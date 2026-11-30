@@ -64,7 +64,8 @@ Thumbs.db
 *.pid
 
 # Docker (uncomment if you don't want to track these)
-# docker-compose.override.yml
+docker-compose.yml
 data/engine.lock
 *.lock
 !data/fyers_token.txt
+
