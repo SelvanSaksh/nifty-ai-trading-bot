@@ -277,12 +277,19 @@ class NiftyBot:
         except Exception as exc:
             print(f"[OPTIONS] Symbol master not loaded yet: {exc}")
 
-    async def stop(self):
-        """Stop the bot engine."""
-        async with self._lock:
-            await self._stop_locked()
+    async def stop(self, close_position: bool = True):
+        """Stop the bot engine.
 
-    async def _stop_locked(self):
+        ``close_position`` (the Stop/Restart controls) closes the open trade
+        at market first. The server's own shutdown (a redeploy, a container
+        restart) passes False: the trade stays open in the database and the
+        next start restores it (_restore_open_trade); a live one keeps its
+        broker stop meanwhile.
+        """
+        async with self._lock:
+            await self._stop_locked(close_position)
+
+    async def _stop_locked(self, close_position: bool = True):
         if self._reconcile_task is not None:
             self._reconcile_task.cancel()
             try:
@@ -302,8 +309,22 @@ class NiftyBot:
 
         # Close the position while the broker session is still up (and
         # before another engine could take over and restore the trade).
-        if self.active_trade:
+        if self.active_trade and close_position:
             await self._emergency_exit("Bot stopped")
+        elif self.active_trade:
+            trade = self.active_trade
+            async with self._trade_lock:
+                await save_trade(trade)
+            protection = (
+                "it is paper, so nothing watches its stop until then"
+                if trade.paper_trade
+                else "its broker stop-loss stays in place"
+            )
+            await self.notifier.send(
+                f"⏸️ Server shutting down: {trade.id} ({trade.remaining_qty} "
+                f"{trade.option_symbol or trade.symbol}) is left open and is picked up "
+                f"at the next start; {protection}"
+            )
 
         if self.engine_leader:
             self._engine_lock.release()
@@ -1294,7 +1315,7 @@ class NiftyBot:
                     return planned
                 contract, premium, sized = planned
                 if sized.qty <= 0:
-                    if self._one_option_lot(paper):
+                    if self._one_option_lot(paper) and sized.over_value_cap():
                         return f"{describe_contract(contract)} at ₹{premium:,.2f}: {sized.why_zero()}"
                     return (
                         f"{describe_contract(contract)} at ₹{premium:,.2f}: {sized.why_zero()} "
@@ -1413,7 +1434,10 @@ class NiftyBot:
             return f"No price for {contract.symbol} ({describe_contract(contract)}): not entered"
         max_value = settings.CAPITAL * settings.MAX_POSITION_LEVERAGE
         if self._one_option_lot(paper):
-            sized = self.risk_manager.one_option_lot(premium, contract.lot_size, max_value)
+            sized = self.risk_manager.one_option_lot(
+                premium, contract.lot_size, max_value,
+                stop_distance=abs(index_price - signal.stop_loss),
+            )
         else:
             sized = self.risk_manager.size_option_position(
                 signal, premium, index_price, contract.lot_size, max_value,
@@ -1975,6 +1999,8 @@ class NiftyBot:
         self.trading_halted = reason
         print(f"[BOT] New trades blocked: {reason}")
         await self.notifier.send(f"⛔ New trades blocked: {reason}")
+        # The dashboard announces it (pop-up, desktop alert) and refreshes.
+        await self._broadcast({"type": "halted", "reason": reason})
 
     async def _freeze(self, reason: str):
         """Stop touching the open trade: its broker state is unknown."""

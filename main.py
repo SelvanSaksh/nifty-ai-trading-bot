@@ -102,9 +102,10 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown
+    # Shutdown (a redeploy or restart of the server): an open trade is kept,
+    # not closed, and restored by the next start.
     try:
-        await app.state.bot.stop()
+        await app.state.bot.stop(close_position=False)
     except Exception as exc:
         print(f"[BOOT] Error while stopping bot: {exc}")
 

@@ -22,20 +22,26 @@ class PositionSize:
     allowed_risk: float            # ₹ the trade may lose at its stop
     risk_per_unit: float           # ₹ per unit between entry and stop
     max_value: Optional[float]     # ₹ position-value cap (equities), else None
+    # What ``allowed_risk`` is, as the refusal names it.
+    risk_label: str = "allowed"
+
+    def over_value_cap(self) -> bool:
+        """One lot costs more than ``max_value``."""
+        return self.max_value is not None and self.lot * self.price > self.max_value
 
     def why_zero(self) -> str:
         """Why ``qty`` is 0, in numbers (call only when it is)."""
         if self.risk_per_unit <= 0:
             return "Position size 0: the stop is at the entry price"
         unit = "share" if self.lot == 1 else f"lot of {self.lot}"
-        if self.max_value is not None and self.lot * self.price > self.max_value:
+        if self.over_value_cap():
             return (
                 f"Position size 0: one {unit} costs ₹{self.lot * self.price:,.0f}, "
                 f"more than the ₹{self.max_value:,.0f} position limit"
             )
         return (
             f"Position size 0: one {unit} risks ₹{self.lot * self.risk_per_unit:,.0f} "
-            f"to the stop, more than the ₹{self.allowed_risk:,.0f} allowed"
+            f"to the stop, more than the ₹{self.allowed_risk:,.0f} {self.risk_label}"
         )
 
 
@@ -331,16 +337,50 @@ class RiskManager:
             raw_qty = min(raw_qty, int(max_value / premium))
         return size(raw_qty // lot_size * lot_size)
 
-    @staticmethod
-    def one_option_lot(premium: float, lot_size: int, max_value: Optional[float]) -> PositionSize:
+    def weekly_pnl_on(self, now: datetime) -> float:
+        """Closed-trade P&L of the ISO week of ``now`` (IST wall-clock); 0
+        while the counters still hold an earlier week (see daily_pnl_on)."""
+        year, week, _ = now.isocalendar()
+        return self.weekly_pnl if self.week == f"{year}-W{week:02d}" else 0.0
+
+    def one_option_lot(
+        self,
+        premium: float,
+        lot_size: int,
+        max_value: Optional[float],
+        stop_distance: float,
+        now: datetime = None,
+    ) -> PositionSize:
         """Exactly one lot of a bought option (paper mode,
-        OPTION_PAPER_ONE_LOT), whatever RISK_PER_TRADE allows; 0 only when
-        that lot's premium is over ``max_value``. ``allowed_risk`` is what the
-        lot can lose at worst: its whole premium."""
+        OPTION_PAPER_ONE_LOT), whatever RISK_PER_TRADE allows.
+
+        0 when that lot's premium is over ``max_value``, or when the lot's
+        worst case at the index stop would take the day or the week past its
+        loss limit. The worst case per unit is the one size_option_position
+        uses: ``min(premium, stop_distance)`` (delta at most 1, never more
+        than the premium paid). ``allowed_risk`` is the loss still allowed
+        before the nearer of the two limits; ``now`` is IST wall-clock time.
+        """
+        if now is None:
+            now = ist_now()
         lot_size = max(1, int(lot_size))
-        cost = premium * lot_size
-        qty = lot_size if premium > 0 and (max_value is None or cost <= max_value) else 0
-        return PositionSize(qty, lot_size, premium, cost, premium, max_value)
+        risk_per_unit = min(premium, stop_distance) if premium > 0 else 0.0
+        daily_room = self.daily_pnl_on(now) - self.daily_loss_limit
+        weekly_room = self.weekly_pnl_on(now) - self.weekly_loss_limit
+        if weekly_room < daily_room:
+            room, label = weekly_room, f"left before the weekly loss limit (₹{self.weekly_loss_limit:,.0f})"
+        else:
+            room, label = daily_room, f"left before the daily loss limit (₹{self.daily_loss_limit:,.0f})"
+        room = max(0.0, room)
+
+        sized = PositionSize(lot_size, lot_size, premium, room, risk_per_unit, max_value, label)
+        if (
+            risk_per_unit <= 0
+            or sized.over_value_cap()
+            or lot_size * risk_per_unit > room
+        ):
+            return PositionSize(0, lot_size, premium, room, risk_per_unit, max_value, label)
+        return sized
 
     def update_after_trade(self, trade: Trade, now: datetime = None):
         """Update risk counters after trade close (the caller saves).

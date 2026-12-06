@@ -557,6 +557,62 @@ async def test_stopping_the_bot_exits_through_the_broker(live_bot):
     assert trade.exit_price == 803.0  # not the entry price
 
 
+async def test_the_stop_control_still_closes_the_open_trade(paper_bot):
+    await enter(paper_bot)
+    paper_bot._last_price = 803.0
+    trade = paper_bot.active_trade
+    await paper_bot.stop()
+    assert paper_bot.active_trade is None
+    assert (trade.status, trade.exit_reason, trade.exit_price) == (
+        TradeStatus.CLOSED, "EMERGENCY: Bot stopped", 803.0,
+    )
+
+
+async def test_a_server_shutdown_keeps_a_paper_trade_for_the_next_start(paper_bot):
+    await enter(paper_bot)
+    paper_bot._last_price = 803.0
+    trade = paper_bot.active_trade
+    await paper_bot.stop(close_position=False)
+    saved = await get_open_trade()
+    assert saved is not None and saved.id == trade.id
+    assert (saved.status, saved.remaining_qty, saved.exit_reason) == (TradeStatus.OPEN, 100, None)
+    assert paper_bot.risk_manager.trades_today == 0  # nothing booked
+    assert "is left open and is picked up at the next start" in paper_bot.messages[-2]
+    assert "nothing watches its stop until then" in paper_bot.messages[-2]
+    # The next start restores it.
+    paper_bot.active_trade = None
+    await paper_bot._restore_open_trade()
+    assert paper_bot.active_trade.id == trade.id
+
+
+async def test_a_server_shutdown_leaves_a_live_trade_and_its_broker_stop(live_bot):
+    await enter(live_bot)
+    trade = live_bot.active_trade
+    calls = list(live_bot.broker.calls)
+    await live_bot.stop(close_position=False)
+    assert live_bot.broker.calls == calls  # no cancel, no market exit
+    assert (await get_open_trade()).id == trade.id
+    assert "its broker stop-loss stays in place" in live_bot.messages[-2]
+    live_bot.active_trade = None
+    await live_bot._restore_open_trade()
+    assert live_bot.active_trade.id == trade.id and live_bot.trading_halted is None
+
+
+def test_the_server_shutdown_does_not_close_the_trade(client, monkeypatch):
+    from bot import NiftyBot
+
+    seen = []
+    original = NiftyBot.stop
+
+    async def stop(self, close_position=True):
+        seen.append(close_position)
+        await original(self, close_position)
+
+    monkeypatch.setattr(NiftyBot, "stop", stop)
+    client.__exit__(None, None, None)  # runs the lifespan shutdown
+    assert seen == [False]
+
+
 # ── Restart recovery ──────────────────────────────────────────────
 
 async def test_an_open_paper_trade_is_restored(paper_bot):
@@ -730,3 +786,21 @@ async def test_fyers_paper_entries_are_not_sent(monkeypatch):
     broker, session = fyers_with()
     reply = await broker.place_order(make_trade())
     assert reply["s"] == "ok" and session.requests == []
+
+
+async def test_a_halt_is_broadcast_to_clients(paper_bot):
+    class Client:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, data):
+            self.sent.append(json.dumps(data))
+
+    client = Client()
+    paper_bot.add_websocket_client(client)
+    await paper_bot._halt("the broker shows 100 NSE:SBIN-EQ open that the bot has no record of")
+    assert json.loads(client.sent[-1]) == {
+        "type": "halted",
+        "reason": "the broker shows 100 NSE:SBIN-EQ open that the bot has no record of",
+    }
+    assert paper_bot.trading_halted.startswith("the broker shows 100")

@@ -92,10 +92,11 @@ class Settings(BaseSettings):
     # the day before). Lot and strikes come from the Fyers symbol master.
     OPTION_MIN_DAYS_TO_EXPIRY: int = 2
     # Paper option trades buy exactly 1 lot, ignoring RISK_PER_TRADE (one
-    # lot can lose far more than it allows); refused only when one lot's
-    # premium is over CAPITAL x MAX_POSITION_LEVERAGE. The daily and weekly
-    # loss limits still apply. False: lots sized on the worst case at the
-    # index stop (size_option_position).
+    # lot can lose far more than it allows). Refused when one lot's premium
+    # is over CAPITAL x MAX_POSITION_LEVERAGE, or when the lot's worst case
+    # at the index stop (min(premium, stop distance) x lot) would take the
+    # day or the week past its loss limit. False: lots sized on the worst
+    # case at the index stop (size_option_position).
     OPTION_PAPER_ONE_LOT: bool = True
     FYERS_SYMBOL_MASTER_URL: str = "https://public.fyers.in/sym_details/NSE_FO.csv"
     
