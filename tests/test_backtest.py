@@ -107,7 +107,14 @@ async def test_replay_signals_match_the_live_engine(db_path, monkeypatch):
     minutes = data.synthetic(4)
     rep = await replay(minutes, max_bars=10**9)
     engine = DecisionEngine()
-    expected = [engine.evaluate(p.analysis) for p in rep.decisions]
+    # Each day's last bar closes at the next morning's first tick: neither
+    # the engine nor the simulator trades it (trade_rules.stale_close_reason).
+    on_time = [
+        p for p in rep.decisions
+        if trade_rules.stale_close_reason(p.candle, rep.ticks[p.tick_index].time) is None
+    ]
+    assert len(rep.decisions) - len(on_time) == 3  # 4 days, 3 overnight gaps
+    expected = [engine.evaluate(p.analysis) for p in on_time]
 
     async def _offline_context(self):
         from backtest.replay import OFFLINE_CONTEXT
@@ -128,8 +135,20 @@ async def test_replay_signals_match_the_live_engine(db_path, monkeypatch):
             seen.append(message["signal"])
 
     bot._broadcast = _capture
+
+    # The engine's clock reads each tick's own time, as it would have live:
+    # otherwise every replayed candle closes days "late" and is not traded.
+    class ReplayClock(datetime):
+        now_utc = datetime(1970, 1, 1)
+
+        @classmethod
+        def utcnow(cls):
+            return cls.now_utc
+
+    monkeypatch.setattr("bot.datetime", ReplayClock)
     epoch = datetime(1970, 1, 1)
     for tick in rep.ticks:
+        ReplayClock.now_utc = tick.time
         await bot._on_tick({
             "symbol": bot.symbol, "ltp": tick.price, "v": 0,
             "exch_time": int((tick.time - epoch).total_seconds()),
@@ -265,6 +284,16 @@ async def test_the_live_risk_rules_apply():
     result = await simulate(Replay(ticks, [decision(long_setup()), second]), Variant(), exact())
     assert len(result.trades) == 1
     assert result.skipped == {"Trade already open": 1}
+
+
+async def test_a_bar_closed_by_the_next_mornings_first_tick_is_not_traded():
+    # The 15:15 IST bar (09:45 UTC) of Monday 26 Oct closes at Tuesday's
+    # 09:15 IST tick: as live, its setup is not taken at Tuesday's open.
+    last_bar = long_setup()
+    last_bar.timestamp = datetime(2026, 10, 26, 9, 45)
+    rep = Replay(path(24000, 24040, start=datetime(2026, 10, 27, 3, 45)), [decision(last_bar)])
+    result = await simulate(rep, Variant(), exact())
+    assert result.trades == [] and result.skipped == {"Stale candle": 1}
 
 
 async def test_trading_waits_for_the_warm_up():

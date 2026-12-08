@@ -167,6 +167,11 @@ class _Sim:
     async def _decide(self, point: DecisionPoint, tick: Tick):
         if self.config.trade_from and tick.time < self.config.trade_from:
             return
+        # As live: a candle closed by the first tick after a gap (the next
+        # morning) is not traded at its old close.
+        if trade_rules.stale_close_reason(point.candle, tick.time) is not None:
+            self._skip("Stale candle")
+            return
         can_trade, reason = await self.risk.can_trade(to_ist(tick.time))
         if not can_trade:
             self._skip(reason.split(":")[0].split(" (")[0])

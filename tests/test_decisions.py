@@ -1,8 +1,9 @@
 """Every closed decision candle records exactly one decision, with its reason."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import trade_rules
 from bot import NiftyBot
 from config import settings
 from database import get_recent_decisions, init_db, save_decision
@@ -164,3 +165,110 @@ def test_api_lists_decisions_newest_first(client):
     # Out-of-range limits are clamped, not refused.
     assert len(client.get("/api/decisions?limit=0").json()["decisions"]) == 1
     assert len(client.get("/api/decisions?limit=999").json()["decisions"]) == 3
+
+
+# ── Stale candles ─────────────────────────────────────────────────
+# A bar is only seen to close when the first tick of a later bar arrives.
+# After a gap (overnight, a weekend, a token that expired) the last bar
+# before it closes hours or days late: it must never be traded at its old
+# close. Seen live: Friday 04 Dec's 15:15 IST bar was scored on Monday
+# 07 Dec at 10:55 IST, when the first tick after the login arrived.
+
+FRIDAY_LAST_BAR = datetime(2026, 12, 4, 9, 45)    # 15:15 IST, naive UTC
+MONDAY_FIRST_TICK = datetime(2026, 12, 7, 5, 25, 43)  # 10:55:43 IST
+
+
+def friday_candle() -> Candle:
+    c = candle()
+    c.timestamp = FRIDAY_LAST_BAR
+    return c
+
+
+async def test_a_candle_closed_after_a_gap_is_recorded_but_not_traded(bot):
+    bot.decision_engine.evaluate = lambda _a: signal()
+    entries, gate = [], []
+
+    async def enter(*args):
+        entries.append(args)
+        return None
+
+    async def gate_open(*_args, **_kwargs):
+        gate.append(True)
+        return True, "OK"
+
+    bot._enter_trade = enter
+    bot.risk_manager.can_trade = gate_open
+    await bot._on_candle_close(friday_candle(), closed_at=MONDAY_FIRST_TICK)
+
+    assert entries == []
+    assert gate == []  # not even asked: nothing may be traded
+    [d] = await get_recent_decisions()
+    assert d["outcome"] == "BLOCKED"
+    assert d["reason"] == (
+        "Stale candle: the 04 Dec 15:15 IST bar closed 2d 19h 25m after it ended "
+        "(the first tick after a gap), so its price is out of date; not traded"
+    )
+    assert d["candle_time"] == FRIDAY_LAST_BAR.isoformat()
+    # Scored anyway, like any blocked candle.
+    assert (d["long_score"], d["short_score"]) == (60, 8)
+    assert any(m["type"] == "skip" and m["reason"] == d["reason"] for m in bot.broadcasts)
+
+
+async def test_a_candle_closed_on_time_is_traded(bot):
+    bot.decision_engine.evaluate = lambda _a: signal()
+    entries = []
+
+    async def enter(*args):
+        entries.append(args)
+        return None
+
+    bot._enter_trade = enter
+    # 10:15 IST: the next bar's first tick, 3 seconds after the bar ended.
+    await bot._on_candle_close(candle(), closed_at=datetime(2026, 10, 26, 4, 45, 3))
+
+    assert len(entries) == 1
+    [d] = await get_recent_decisions()
+    assert d["outcome"] == "ENTERED"
+
+
+def test_the_close_may_be_up_to_two_minutes_late():
+    c = candle()  # 04:30-04:45 UTC
+    ended = datetime(2026, 10, 26, 4, 45)
+    assert trade_rules.stale_close_reason(c, None) is None
+    assert trade_rules.stale_close_reason(c, ended + timedelta(minutes=2)) is None
+    reason = trade_rules.stale_close_reason(c, ended + timedelta(minutes=2, seconds=1))
+    assert reason.startswith("Stale candle: the 26 Oct 10:00 IST bar closed 2m after it ended")
+    late = trade_rules.stale_close_reason(c, ended + timedelta(hours=1, minutes=5))
+    assert "closed 1h 5m after" in late
+
+
+async def test_monday_first_tick_does_not_trade_fridays_last_bar(bot):
+    """The whole path, from the feed's ticks (as normalize_tick shapes them)."""
+    bot.decision_engine.evaluate = lambda _a: signal()
+    entries = []
+
+    async def enter(*args):
+        entries.append(args)
+        return None
+
+    bot._enter_trade = enter
+
+    def tick(at: datetime, price: float, volume: int) -> dict:
+        epoch = int(at.replace(tzinfo=timezone.utc).timestamp())
+        return {"symbol": settings.TRADING_SYMBOL, "ltp": price, "v": volume,
+                "open": 0.0, "high": 0.0, "low": 0.0, "prev_close": 0.0,
+                "ch": None, "chp": None, "type": "sf", "exch_time": epoch}
+
+    # Friday 15:16 and 15:29 IST, inside the last 15m bar.
+    await bot._on_tick(tick(datetime(2026, 12, 4, 9, 46), 24000.0, 1_000))
+    await bot._on_tick(tick(datetime(2026, 12, 4, 9, 59), 24010.0, 1_500))
+    assert await get_recent_decisions() == []
+    # Monday 09:16 IST: received now, days after that bar ended.
+    await bot._on_tick(tick(datetime(2026, 12, 7, 3, 46), 24100.0, 200))
+
+    assert entries == []
+    [d] = await get_recent_decisions()
+    assert d["outcome"] == "BLOCKED"
+    assert d["candle_time"] == FRIDAY_LAST_BAR.isoformat()
+    assert d["reason"].startswith("Stale candle: the 04 Dec 15:15 IST bar closed ")
+    assert d["price"] == 24010.0

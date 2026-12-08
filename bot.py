@@ -1092,7 +1092,7 @@ class NiftyBot:
         
         # If candle closed, run full analysis
         if closed_candle:
-            await self._on_candle_close(closed_candle)
+            await self._on_candle_close(closed_candle, closed_at=received_at)
     
     def _traded_since_last_tick(self, symbol: str, day_volume: Any, at: datetime) -> int:
         """Quantity traded since ``symbol``'s previous tick, from the day's
@@ -1148,14 +1148,21 @@ class NiftyBot:
                 "timestamp": timestamp.isoformat(),
             }
     
-    async def _on_candle_close(self, candle: Candle):
+    async def _on_candle_close(self, candle: Candle, closed_at: Optional[datetime] = None):
         """Full decision cycle on closed candle. Every cycle ends in exactly
-        one recorded decision (see ``_record_decision``)."""
+        one recorded decision (see ``_record_decision``).
+
+        ``closed_at`` (naive UTC) is when the tick that closed the candle
+        arrived; a candle that closed too late to trade is only recorded.
+        """
         # Save candle to DB
         await save_candle(candle, self.symbol)
 
-        # Check if trading allowed — NOW WITH await
-        can_trade, reason = await self.risk_manager.can_trade()
+        stale = trade_rules.stale_close_reason(candle, closed_at)
+        if stale is not None:
+            can_trade, reason = False, stale
+        else:
+            can_trade, reason = await self.risk_manager.can_trade()
         if not can_trade:
             # Scored anyway, so the timeline shows what the gate held back.
             await self._record_decision(

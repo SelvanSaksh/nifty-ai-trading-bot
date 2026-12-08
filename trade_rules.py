@@ -1,23 +1,32 @@
 """
 Exit rules of an open trade: square-off, stop-loss, the three targets and
-the move of the stop to breakeven after T1.
+the move of the stop to breakeven after T1; and the one entry rule about
+time: a candle that closed too late is not traded.
 
 Pure functions, shared by the live engine (bot.py) and the backtester, so a
 backtest manages trades exactly as the bot does.
 """
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from config import settings
+from models.candle import Candle
 from models.enums import Direction, TradeStatus
 from models.trade import Trade
-from utils.helpers import round_to_tick
+from utils.helpers import TIMEFRAME_MINUTES, round_to_tick
 from utils.market_time import parse_hhmm, to_ist
 
 #: Share of the *initial* quantity taken off at T1 and T2. The rest rides to T3.
 T1_FRACTION = 0.5
 T2_FRACTION = 0.375
+
+#: A candle is only traded if it closed (the first tick of the next bar
+#: arrived) at most this long after its end. A bar is only seen to close
+#: when a later tick arrives, so after a gap (overnight, a weekend, a dead
+#: token, a feed outage) the last bar before it closes hours or days late,
+#: and its close price, stop and targets are long out of date.
+CANDLE_CLOSE_MAX_DELAY = timedelta(minutes=2)
 
 
 @dataclass(frozen=True)
@@ -93,3 +102,31 @@ def partial_qty(trade: Trade, fraction: float, lot: int) -> int:
     """Whole lots of ``fraction`` of the initial quantity (0 = too small to split)."""
     qty = int(trade.initial_qty * fraction) // lot * lot
     return min(qty, trade.remaining_qty)
+
+
+def stale_close_reason(candle: Candle, closed_at_utc: Optional[datetime]) -> Optional[str]:
+    """Why ``candle`` is too old to trade, or None. ``closed_at_utc`` is
+    when the tick that closed it arrived (naive UTC); None skips the check.
+
+    E.g. Friday's 15:15 IST bar is closed by Monday's first tick: it is
+    recorded, never traded.
+    """
+    if closed_at_utc is None:
+        return None
+    ended = candle.timestamp + timedelta(minutes=TIMEFRAME_MINUTES.get(candle.timeframe, 15))
+    late = closed_at_utc - ended
+    if late <= CANDLE_CLOSE_MAX_DELAY:
+        return None
+    bar = to_ist(candle.timestamp).strftime("%d %b %H:%M")
+    total = int(late.total_seconds() // 60)
+    days, rest = divmod(total, 24 * 60)
+    hours, mins = divmod(rest, 60)
+    parts = [f"{days}d"] if days else []
+    if hours:
+        parts.append(f"{hours}h")
+    if mins or not parts:
+        parts.append(f"{mins}m")
+    return (
+        f"Stale candle: the {bar} IST bar closed {' '.join(parts)} after it ended "
+        "(the first tick after a gap), so its price is out of date; not traded"
+    )
