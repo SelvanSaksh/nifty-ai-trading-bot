@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     STRUCTURE_START: str = "2026-01-01"
     TRADING_SYMBOL_NAME: str = "Reliance"
     PAPER_TRADING: bool = True
-    CAPITAL: float = 18_000.0
+    CAPITAL: float = 40_000.0
     RISK_PER_TRADE: float = 0.01
     MAX_DAILY_LOSS: float = 0.025
     MAX_WEEKLY_LOSS: float = 0.05
