@@ -5,7 +5,7 @@ import pytest
 
 
 #: The capital the trade-mechanics tests are written for (₹1,000 risk at
-#: 1%). The shipped default is 40,000;
+#: 1%). The shipped default is 18,000;
 #: a test that needs another figure patches settings.CAPITAL itself.
 TEST_CAPITAL = 100_000.0
 
