@@ -5,6 +5,7 @@ from datetime import timedelta
 
 import pytest
 
+import trade_rules
 from bot import TradeExitError
 from database import get_open_trade, get_recent_trades
 from models.enums import Direction, SignalResult, TradeStatus
@@ -69,7 +70,9 @@ async def test_a_paper_trade_exits_at_the_last_price(paper_bot):
     assert client.sent[-1]["total"] == 650.0 and client.sent[-1]["position"] is None
 
 
-async def test_a_paper_short_exit_books_a_loss(paper_bot):
+async def test_a_paper_short_exit_books_a_loss(paper_bot, monkeypatch):
+    # A short from before LONG_ONLY, still managed to its exit.
+    monkeypatch.setattr(trade_rules, "LONG_ONLY", False)
     await enter(paper_bot, make_signal(direction=Direction.SHORT, stop=810.0, t1=780.0, t2=770.0, t3=760.0))
     trade = paper_bot.active_trade
     paper_bot._last_price = 803.0
@@ -215,7 +218,9 @@ async def test_day_pnl_never_guesses_a_missing_price(paper_bot):
     assert pnl["position"]["price"] is None
 
 
-async def test_a_short_is_marked_the_other_way(paper_bot):
+async def test_a_short_is_marked_the_other_way(paper_bot, monkeypatch):
+    # A short from before LONG_ONLY, still managed to its exit.
+    monkeypatch.setattr(trade_rules, "LONG_ONLY", False)
     await enter(paper_bot, make_signal(direction=Direction.SHORT, stop=810.0, t1=780.0, t2=770.0, t3=760.0))
     paper_bot._last_price = 797.0
     assert paper_bot.day_pnl()["unrealized"] == 300.0

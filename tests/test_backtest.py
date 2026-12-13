@@ -13,6 +13,7 @@ from backtest.simulator import COMPONENTS, Settings, Variant, simulate
 from decision_engine import DecisionEngine
 from models.candle import Candle
 from models.enums import Direction, TradeStatus
+from models.signal import Signal
 from models.trade import Trade
 
 # Monday 2026-10-26, the 10:00-10:15 IST bar (04:30 UTC); it closes on the
@@ -294,6 +295,20 @@ async def test_a_bar_closed_by_the_next_mornings_first_tick_is_not_traded():
     rep = Replay(path(24000, 24040, start=datetime(2026, 10, 27, 3, 45)), [decision(last_bar)])
     result = await simulate(rep, Variant(), exact())
     assert result.trades == [] and result.skipped == {"Stale candle": 1}
+
+
+async def test_a_short_signal_is_not_traded(monkeypatch):
+    # As live: long only. A valid SHORT setup is counted, then skipped.
+    short = Signal(
+        timestamp=BAR, direction=Direction.SHORT, score=80, confidence=0.8,
+        reasoning="test", stop_loss=24010, target_1=23985, target_2=23975,
+        target_3=23965, risk_reward=2.5,
+    )
+    monkeypatch.setattr(DecisionEngine, "evaluate", lambda _self, _a: short)
+    rep = Replay(path(24000, 23980, 23960), [decision(long_setup())])
+    result = await simulate(rep, Variant(), exact())
+    assert result.signals == 1
+    assert result.trades == [] and result.skipped == {"Short signal (long only)": 1}
 
 
 async def test_trading_waits_for_the_warm_up():

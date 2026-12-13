@@ -28,6 +28,11 @@ T2_FRACTION = 0.375
 #: and its close price, stop and targets are long out of date.
 CANDLE_CLOSE_MAX_DELAY = timedelta(minutes=2)
 
+#: Trades are only bought, never sold short: a SHORT signal is scored and
+#: recorded, not traded (paper and live alike, and in the backtest). A short
+#: opened before this rule (restored at start) is still managed to its exit.
+LONG_ONLY = True
+
 
 @dataclass(frozen=True)
 class ExitAction:
@@ -102,6 +107,16 @@ def partial_qty(trade: Trade, fraction: float, lot: int) -> int:
     """Whole lots of ``fraction`` of the initial quantity (0 = too small to split)."""
     qty = int(trade.initial_qty * fraction) // lot * lot
     return min(qty, trade.remaining_qty)
+
+
+def short_block_reason(direction: Direction, name: str) -> Optional[str]:
+    """Why a ``direction`` trade in ``name`` is not opened (LONG_ONLY), or None."""
+    if LONG_ONLY and direction == Direction.SHORT:
+        return (
+            f"{name} is traded long only: a SHORT signal would sell it short, "
+            "so it is not traded"
+        )
+    return None
 
 
 def stale_close_reason(candle: Candle, closed_at_utc: Optional[datetime]) -> Optional[str]:

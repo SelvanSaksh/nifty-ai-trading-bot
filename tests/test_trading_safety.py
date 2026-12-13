@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+import trade_rules
 from brokers.base import ORDER_CANCELLED, ORDER_FILLED, ORDER_PENDING
 from brokers.fyers_broker import FyersBroker
 from brokers.fyers_broker_mock import FyersBroker as MockBroker
@@ -298,6 +299,23 @@ async def test_only_one_trade_can_be_open(paper_bot):
     assert len(await get_recent_trades(10)) == 1
 
 
+async def test_a_paper_equity_is_never_sold_short(paper_bot):
+    reason = await enter(paper_bot, make_signal(direction=Direction.SHORT, stop=810.0, t1=780, t2=770, t3=760))
+    assert reason == (
+        f"{paper_bot.symbol_name or paper_bot.symbol} is traded long only: "
+        "a SHORT signal would sell it short, so it is not traded"
+    )
+    assert paper_bot.active_trade is None
+    assert await get_recent_trades(10) == []
+
+
+async def test_a_live_equity_is_never_sold_short(live_bot):
+    reason = await enter(live_bot, make_signal(direction=Direction.SHORT, stop=810.0, t1=780, t2=770, t3=760))
+    assert "is traded long only" in reason
+    assert live_bot.active_trade is None
+    assert live_bot.broker.calls == []  # no order of any kind
+
+
 async def test_an_oversized_trade_is_skipped(paper_bot):
     reason = await enter(paper_bot, make_signal(stop=700.0, confidence=0.0), price=800.0)
     # ₹500 risk / ₹100 per share = 5 shares is still a trade...
@@ -404,7 +422,10 @@ async def test_live_entry_uses_the_broker_fill_price(live_bot):
     assert live_bot.active_trade.entry_price == 801.5
 
 
-async def test_a_short_protects_with_a_buy_stop(live_bot):
+async def test_a_short_protects_with_a_buy_stop(live_bot, monkeypatch):
+    # Shorts are no longer opened (LONG_ONLY); a short from before the rule
+    # is still handled with a buy stop.
+    monkeypatch.setattr(trade_rules, "LONG_ONLY", False)
     await enter(live_bot, make_signal(direction=Direction.SHORT, stop=810.0, t1=780, t2=770, t3=760))
     assert live_bot.broker.calls == [("market", -1, 100), ("stop", 1, 100, 810.0)]
 

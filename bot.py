@@ -1314,6 +1314,13 @@ class NiftyBot:
             paper = settings.PAPER_TRADING
             contract = None
             option_fields: Dict[str, Any] = {}
+            if not trades_options(self.symbol):
+                # Options say it their own way (calls only, see _plan_option_entry).
+                blocked = trade_rules.short_block_reason(
+                    signal.direction, self.symbol_name or self.symbol
+                )
+                if blocked is not None:
+                    return blocked
             if trades_options(self.symbol):
                 # The index is not bought: its at-the-money call is, while
                 # the stop and targets stay index levels (see models/trade.py).

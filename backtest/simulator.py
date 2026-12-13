@@ -186,6 +186,10 @@ class _Sim:
         if self.active is not None:
             self._skip("Trade already open")
             return
+        # As live: long only, a SHORT signal is not traded.
+        if trade_rules.short_block_reason(signal.direction, self.config.symbol) is not None:
+            self._skip("Short signal (long only)")
+            return
 
         # NiftyBot._enter_trade: sized at the closed candle's price.
         qty = self.risk.size_position(

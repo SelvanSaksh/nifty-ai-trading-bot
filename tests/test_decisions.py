@@ -121,6 +121,21 @@ async def test_a_signal_that_could_not_be_entered(bot):
     assert d["reason"].startswith("Position size 0")
 
 
+async def test_a_short_signal_on_an_equity_is_recorded_not_traded(bot):
+    # Long only: a bearish setup is shown on the timeline, never sold short.
+    bot.decision_engine.evaluate = lambda _a: signal(direction=Direction.SHORT)
+    await bot._on_candle_close(candle())
+
+    [d] = await get_recent_decisions()
+    assert d["outcome"] == "NOT_ENTERED"
+    assert d["reason"] == (
+        f"{bot.symbol_name} is traded long only: a SHORT signal would sell it short, "
+        "so it is not traded"
+    )
+    assert (d["direction"], d["score"]) == ("SHORT", 80)
+    assert bot.active_trade is None
+
+
 async def test_an_entered_trade(bot):
     bot.decision_engine.evaluate = lambda _a: signal(direction=Direction.SHORT)
 
