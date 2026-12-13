@@ -60,7 +60,13 @@ class Trade(BaseModel):
     underlying_entry_price: Optional[float] = None
 
     # P&L
-    realized_pnl: float = 0.0
+    realized_pnl: float = 0.0  # net of ``charges``
+    charges: float = 0.0       # estimated ₹ charges of the fills so far
+    # ₹ the whole position was expected to lose at its stop when it opened
+    # (for an option trade: OPTION_DELTA x the index stop, at most the
+    # premium, per unit). The rupee stop closes it at RUPEE_STOP_MULTIPLE
+    # x this; None (older trades): no rupee stop.
+    planned_risk: Optional[float] = None
     result: Optional[SignalResult] = None
     
     # Metadata

@@ -14,8 +14,8 @@ from models.signal import Signal
 
 def analysis(close=100.0, rsi=55):
     candle = Candle(timestamp=datetime(2026, 10, 26, 4, 30), open=close, high=close + 1,
-                    low=close - 1, close=close, volume=0, ema_20=99, ema_50=98,
-                    ema_200=97, vwap=95, rsi=rsi, macd_hist=1.0, atr=1)
+                    low=close - 1, close=close, volume=0, ema_20=close - 1, ema_50=close - 2,
+                    ema_200=close - 3, vwap=close - 5, rsi=rsi, macd_hist=1.0, atr=1)
     return {"candle": candle, "patterns": [], "divergence": None, "fvg": None,
             "liquidity_sweep": None, "higher_timeframe_trend": Direction.WAIT}
 

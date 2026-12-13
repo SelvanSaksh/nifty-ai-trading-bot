@@ -38,24 +38,77 @@ class Settings(BaseSettings):
     PAPER_TRADING: bool = True
     CAPITAL: float = 18_000.0
     RISK_PER_TRADE: float = 0.01
+    # Size on the balance (CAPITAL plus the net P&L of every closed trade of
+    # the same mode, paper or live, entered on/after BALANCE_START, an ISO
+    # date; empty: all) instead of CAPITAL: risk shrinks after losses. The
+    # loss limits stay fractions of CAPITAL.
+    SIZE_ON_BALANCE: bool = True
+    BALANCE_START: str = ""
+    # A trade whose round-trip charges at T1 are over this share of its
+    # gross T1 profit is skipped (it barely pays when it wins). 0: off.
+    # Sizing counts the charges inside the allowed risk (with BOOK_CHARGES).
+    MAX_CHARGES_SHARE: float = 0.25
     MAX_DAILY_LOSS: float = 0.025
     MAX_WEEKLY_LOSS: float = 0.05
     MAX_TRADES_PER_DAY: int = 5
     COOLDOWN_MINUTES: int = 30
+    # This many losing trades end the trading day (0: off). The 30-minute
+    # cooldown after 2 losses in a row only matters when this is above 2.
+    MAX_LOSSES_PER_DAY: int = 2
+    # Account stop: no new trades once the balance (CAPITAL plus all closed
+    # net P&L of the mode, since BALANCE_START) is this share below where
+    # it was last reset (CAPITAL until the first reset, POST
+    # /api/risk/drawdown/reset). 0: off.
+    MAX_DRAWDOWN: float = 0.15
+    # An open trade whose loss (at the option's own price for an option
+    # trade) reaches this multiple of the loss planned at entry is closed,
+    # whatever the price stop says: premium collapse, gaps. 0: off.
+    RUPEE_STOP_MULTIPLE: float = 1.25
     NEWS_BLACKOUT_MINUTES: int = 15
     
     # ── Signal Thresholds ───────────────────────────────────────
     MIN_SCORE_THRESHOLD: int = 55
     MIN_RISK_REWARD: float = 1.5
 
-    # ── Stop and targets (multiples of the decision candle's ATR) ─
-    # Both measured from the candle close the trade is sized at, so the
-    # reward:risk of a signal is TARGET_1_ATR / STOP_ATR (1.5) whatever the
-    # candle's shape. After T1 the stop moves to the entry price.
+    # ── Stop and targets (decision_engine.trade_levels) ─────────
+    # The stop goes just below the nearest swing low (support zone) under
+    # the close, STOP_BUFFER_ATR x ATR beneath its low, and at least
+    # STOP_MIN_ATR x ATR from the close so noise cannot reach it. A swing
+    # low more than STOP_MAX_ATR x ATR away is too much risk: no trade.
+    # Without a swing low below, the stop is STOP_ATR x ATR. Shorts mirror
+    # it with swing highs. ATR is Wilder's ATR(14) of the decision candle.
     STOP_ATR: float = 1.0
-    TARGET_1_ATR: float = 1.5
-    TARGET_2_ATR: float = 2.5
-    TARGET_3_ATR: float = 3.5
+    # ── No chasing ─────────────────────────────────────────────
+    # A setup is not bought when its close is more than CHASE_MAX_EMA20_ATR
+    # x ATR above EMA 20 (below, for a short), or the signal candle's own
+    # range is over CHASE_MAX_CANDLE_ATR x ATR: that buys the top of a spike.
+    CHASE_MAX_EMA20_ATR: float = 1.5
+    CHASE_MAX_CANDLE_ATR: float = 2.0
+    STOP_BUFFER_ATR: float = 0.1
+    STOP_MIN_ATR: float = 0.5
+    STOP_MAX_ATR: float = 2.0
+    # Targets are multiples of the trade's own risk R (entry to stop), so
+    # every trade aims for at least TARGET_1_R x what it risks. T2 and T3
+    # are held TARGET_CAP_BUFFER_ATR x ATR short of the nearest resistance
+    # (support for a short), never short of T1. After T1 the stop moves to
+    # the entry, after T2 to T1; a position too small to split (one option
+    # lot) is sold whole at T1 (trade_rules).
+    TARGET_1_R: float = 1.5
+    TARGET_2_R: float = 2.5
+    TARGET_3_R: float = 3.5
+    TARGET_CAP_BUFFER_ATR: float = 0.1
+    # ── Exits at a candle close (trade_rules.candle_exit) ───────
+    # The market turned: a candle closes below the latest swing low (above
+    # the latest swing high, for a short), or structure breaks against the
+    # trade after entry.
+    REVERSAL_EXIT: bool = True
+    # T1 not reached within this many candles: closed at the next close.
+    # 0 switches it off.
+    TIME_STOP_CANDLES: int = 6
+    # Every fill pays estimated charges (brokerage, STT, exchange, SEBI,
+    # stamp, GST; backtest/costs.py), so trade P&L, and the loss limits that
+    # read it, are net. Live, the broker's contract note is the exact figure.
+    BOOK_CHARGES: bool = True
 
     # ── Entry filters (decision_engine; switch off to trade as before) ─
     # Sideways: no trade while the 15m market structure has no confirmed
@@ -90,6 +143,10 @@ class Settings(BaseSettings):
     # from then on. Fyers squares INTRADAY positions off itself around 15:20
     # and charges for it.
     SQUARE_OFF_TIME: str = "15:15"
+    # The last candle close a new trade opens at: the 14:15 candle (closing
+    # 14:30) is the last one traded, so every trade has at least 45 minutes
+    # to reach T1 before the square-off.
+    LAST_ENTRY_TIME: str = "14:30"
     # Quantity step for instruments without their own lot: index paper
     # trades simulate futures in lots of this size. Set it to the current
     # exchange lot. Equities (-EQ) always trade in single shares.
@@ -158,15 +215,27 @@ def public_config() -> dict:
         "trading_symbol": settings.TRADING_SYMBOL,
         "capital": settings.CAPITAL,
         "risk_per_trade": settings.RISK_PER_TRADE,
+        "size_on_balance": settings.SIZE_ON_BALANCE,
+        "max_charges_share": settings.MAX_CHARGES_SHARE,
         "max_daily_loss": settings.MAX_DAILY_LOSS,
         "max_weekly_loss": settings.MAX_WEEKLY_LOSS,
         "max_trades_per_day": settings.MAX_TRADES_PER_DAY,
         "cooldown_minutes": settings.COOLDOWN_MINUTES,
+        "max_losses_per_day": settings.MAX_LOSSES_PER_DAY,
+        "max_drawdown": settings.MAX_DRAWDOWN,
+        "rupee_stop_multiple": settings.RUPEE_STOP_MULTIPLE,
         "news_blackout_minutes": settings.NEWS_BLACKOUT_MINUTES,
         "min_score_threshold": settings.MIN_SCORE_THRESHOLD,
         "min_risk_reward": settings.MIN_RISK_REWARD,
         "stop_atr": settings.STOP_ATR,
-        "target_atr": [settings.TARGET_1_ATR, settings.TARGET_2_ATR, settings.TARGET_3_ATR],
+        "stop_buffer_atr": settings.STOP_BUFFER_ATR,
+        "stop_min_atr": settings.STOP_MIN_ATR,
+        "stop_max_atr": settings.STOP_MAX_ATR,
+        "target_r": [settings.TARGET_1_R, settings.TARGET_2_R, settings.TARGET_3_R],
+        "target_cap_buffer_atr": settings.TARGET_CAP_BUFFER_ATR,
+        "reversal_exit": settings.REVERSAL_EXIT,
+        "time_stop_candles": settings.TIME_STOP_CANDLES,
+        "book_charges": settings.BOOK_CHARGES,
         "sideways_filter": settings.SIDEWAYS_FILTER,
         "sideways_adx_min": settings.SIDEWAYS_ADX_MIN,
         "sr_filter": settings.SR_FILTER,
@@ -176,6 +245,9 @@ def public_config() -> dict:
         "trading_start_time": settings.TRADING_START_TIME,
         "trading_end_time": settings.TRADING_END_TIME,
         "square_off_time": settings.SQUARE_OFF_TIME,
+        "last_entry_time": settings.LAST_ENTRY_TIME,
+        "chase_max_ema20_atr": settings.CHASE_MAX_EMA20_ATR,
+        "chase_max_candle_atr": settings.CHASE_MAX_CANDLE_ATR,
         "lot_size": settings.LOT_SIZE,
         # Index -> what is bought for it (its ATM call).
         "option_underlyings": _option_underlyings(),

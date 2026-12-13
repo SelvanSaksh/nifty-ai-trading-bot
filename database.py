@@ -197,6 +197,8 @@ async def init_db():
             "option_strike": "REAL",
             "option_expiry": "TEXT",
             "lot_size": "INTEGER",
+            "charges": "REAL NOT NULL DEFAULT 0",
+            "planned_risk": "REAL",
             "underlying_entry_price": "REAL",
         })
 
@@ -381,7 +383,7 @@ _TRADE_COLUMNS = (
     "exit_price", "exit_time", "exit_reason",
     "entry_order_id", "sl_order_id",
     "option_symbol", "option_type", "option_strike", "option_expiry",
-    "lot_size", "underlying_entry_price",
+    "lot_size", "underlying_entry_price", "charges", "planned_risk",
 )
 _TRADE_TIMES = {
     "entry_time", "exit_t1_time", "exit_t2_time", "exit_t3_time", "exit_sl_time",
@@ -454,6 +456,20 @@ async def get_trade(trade_id: str) -> Optional[Trade]:
         cursor = await db.execute("SELECT * FROM trades WHERE id = ?", (trade_id,))
         row = await cursor.fetchone()
     return _row_to_trade(row) if row is not None else None
+
+
+async def get_closed_pnl(paper: bool, since: Optional[str] = None) -> float:
+    """Net P&L of every closed trade of one mode (paper or live), entered
+    on/after ``since`` (ISO date) when given."""
+    query = "SELECT COALESCE(SUM(realized_pnl), 0) FROM trades WHERE status = 'CLOSED' AND paper_trade = ?"
+    params: list = [int(paper)]
+    if since:
+        query += " AND entry_time >= ?"
+        params.append(since)
+    async with _db() as db:
+        cursor = await db.execute(query, params)
+        row = await cursor.fetchone()
+    return float(row[0] or 0.0)
 
 
 async def get_closed_trades() -> List[Trade]:

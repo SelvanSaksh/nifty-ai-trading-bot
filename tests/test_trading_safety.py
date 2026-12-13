@@ -361,14 +361,16 @@ async def test_partial_exits_are_whole_lots(paper_bot):
     assert trade.exit_t3_qty == 50 and trade.status == TradeStatus.CLOSED
 
 
-async def test_a_single_lot_rides_to_the_next_target(paper_bot):
+async def test_a_single_lot_is_sold_whole_at_t1(paper_bot):
     paper_bot.symbol = "NSE:FINNIFTY-INDEX"  # paper futures, lot LOT_SIZE
     await enter(paper_bot, make_signal(stop=24480.0, t1=24510, t2=24520, t3=24530), price=24500.0)
     trade = paper_bot.active_trade
     assert trade.quantity == 50
     await paper_bot._manage_trade(24510.0, T0 + timedelta(minutes=5))
-    assert trade.status == TradeStatus.PARTIAL_1
-    assert (trade.exit_t1_qty, trade.remaining_qty) == (None, 50)
+    # Half a lot cannot be sold: the whole lot books its profit at T1.
+    assert paper_bot.active_trade is None
+    assert (trade.status, trade.exit_reason, trade.exit_price) == (TradeStatus.CLOSED, "TARGET_1", 24510.0)
+    assert trade.realized_pnl == 50 * 10
 
 
 # ── End-of-day square-off ─────────────────────────────────────────

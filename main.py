@@ -683,7 +683,19 @@ async def get_risk_status():
         "daily_loss_limit": round(rm.daily_loss_limit, 2),
         "weekly_loss_limit": round(rm.weekly_loss_limit, 2),
         "max_trades_per_day": rm.max_trades_per_day,
+        "losses_today": rm.losses_today,
+        "max_losses_per_day": settings.MAX_LOSSES_PER_DAY,
+        "balance": round(rm.balance, 2) if rm.balance is not None else None,
+        "drawdown_base": round(rm.drawdown_base if rm.drawdown_base is not None else settings.CAPITAL, 2),
+        "max_drawdown": settings.MAX_DRAWDOWN,
     }
+
+
+@app.post("/api/risk/drawdown/reset", dependencies=[Depends(require_admin)])
+async def reset_drawdown():
+    """Lift the account stop: the drawdown is measured from the current
+    balance from now on."""
+    return await app.state.bot.reset_drawdown()
 
 
 # ── WebSocket Live Feed ─────────────────────────────────────────

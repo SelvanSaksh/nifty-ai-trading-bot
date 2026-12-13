@@ -58,10 +58,35 @@ EQUITY_INTRADAY = CostModel(
     stamp_buy_pct=0.003,
 )
 
+#: Index options (bought calls), intraday: charges on the premium.
+OPTIONS = CostModel(
+    name="options",
+    brokerage_per_order=20.0,
+    brokerage_pct_cap=0.0,
+    stt_sell_pct=0.1,
+    exchange_txn_pct=0.03503,
+    sebi_pct=0.0001,
+    stamp_buy_pct=0.003,
+)
+
 #: No charges at all (to see the raw edge).
 NONE = CostModel("none", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-PRESETS = {m.name: m for m in (FUTURES, EQUITY_INTRADAY, NONE)}
+PRESETS = {m.name: m for m in (FUTURES, EQUITY_INTRADAY, OPTIONS, NONE)}
+
+
+def model_for(symbol: str, option: bool = False) -> CostModel:
+    """The charges a trade of ``symbol`` pays: option rates on the premium
+    of an option trade, equity rates for a stock, futures rates otherwise."""
+    if option:
+        return OPTIONS
+    return preset_for(symbol)
+
+
+def round_trip_cost(model: CostModel, long: bool, entry: float, exit: float, qty: int) -> float:
+    """₹ charges of opening ``qty`` at ``entry`` and closing at ``exit``."""
+    side = 1 if long else -1
+    return model.order_cost(side, entry, qty) + model.order_cost(-side, exit, qty)
 
 
 def preset_for(symbol: str) -> CostModel:

@@ -30,7 +30,8 @@ def test_reliance_is_the_default_instrument():
     assert (settings.TRADING_SYMBOL, settings.TRADING_SYMBOL_NAME) == ("NSE:RELIANCE-EQ", "Reliance")
     config = public_config()
     assert config["trading_symbol"] == "NSE:RELIANCE-EQ"
-    assert (config["stop_atr"], config["target_atr"]) == (1.0, [1.5, 2.5, 3.5])
+    assert (config["stop_atr"], config["target_r"]) == (1.0, [1.5, 2.5, 3.5])
+    assert (config["stop_buffer_atr"], config["stop_min_atr"], config["stop_max_atr"]) == (0.1, 0.5, 2.0)
     assert config["max_position_leverage"] == 1.0
 
 

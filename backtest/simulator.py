@@ -128,6 +128,7 @@ class _Sim:
         self.variant = variant
         self.config = config
         self.risk = BacktestRiskManager()
+        self.risk.balance = config.capital  # the account stop's balance
         self.lot = config.lot_size or self.risk.lot_size_for(config.symbol)
         self.costs = config.costs or preset_for(config.symbol)
         self.active: Optional[TradeRecord] = None
@@ -167,6 +168,9 @@ class _Sim:
                 if self.active is not None:
                     self._manage(tick)
                 point = decisions.get(i)
+                if point is not None and self.active is not None:
+                    # NiftyBot._candle_exit: before the entry gate.
+                    self._candle_exit(point, tick)
                 if point is not None:
                     await self._decide(point, tick)
             if self.active is not None and ticks:
@@ -202,31 +206,53 @@ class _Sim:
             self._skip("Short signal (long only)")
             return
 
-        # NiftyBot._enter_trade: sized at the closed candle's price.
-        qty = self.risk.size_position(
-            signal, point.candle.close, self.lot, self.risk.max_position_value(self.config.symbol)
-        ).qty
+        # NiftyBot._enter_trade: at the price of the moment (the tick that
+        # closed the candle), not dropped when it is past the stop or T1.
+        levels = trade_rules.entry_levels(signal, tick.price)
+        if isinstance(levels, str):
+            self._skip("Price past the stop" if "stop" in levels.split(":")[0] else "Price past T1")
+            return
+        # As live: on the balance, charges counted (BOOK_CHARGES).
+        balance = self.config.capital
+        if settings.SIZE_ON_BALANCE:
+            balance += sum(r.net if settings.BOOK_CHARGES else r.gross for r in self.result.trades)
+        sized = self.risk.size_position(
+            signal, tick.price, self.lot,
+            self.risk.max_position_value(self.config.symbol, balance),
+            capital=balance, costs=self.costs if settings.BOOK_CHARGES else None,
+            target_1=levels[0], now=to_ist(tick.time),
+        )
+        qty = sized.qty
         if qty <= 0:
-            self._skip("Position size 0")
+            self._skip("Charges too high" if (sized.refusal or "").startswith("Charges") else "Position size 0")
             return
 
         trade = Trade(
             entry_time=tick.time, direction=signal.direction, entry_price=0.0,
             quantity=qty, initial_qty=qty, remaining_qty=qty,
-            stop_loss=round_to_tick(signal.stop_loss), target_1=signal.target_1,
-            target_2=signal.target_2, target_3=signal.target_3,
+            stop_loss=round_to_tick(signal.stop_loss), target_1=levels[0],
+            target_2=levels[1], target_3=levels[2],
             symbol=self.config.symbol, signal_score=signal.score,
             confidence=signal.confidence, paper_trade=True,
         )
         record = TradeRecord(trade, risk_rupees=0.0)
         trade.entry_price = self._fill(record, self._side(trade), tick.price, qty)
+        if trade.entry_price != tick.price:
+            # As a live fill: targets measured again from the real entry.
+            trade.target_1, trade.target_2, trade.target_3 = trade_rules.targets_from(
+                trade.direction, trade.entry_price, trade.stop_loss, signal.target_cap
+            )
         record.risk_rupees = abs(trade.entry_price - trade.stop_loss) * qty
+        trade.planned_risk = round(record.risk_rupees, 2)
         self.active = record
 
     def _manage(self, tick: Tick):
         record = self.active
         trade = record.trade
-        action = trade_rules.next_exit(trade, tick.price, tick.time)
+        action = trade_rules.next_exit(trade, tick.price, tick.time, self.lot)
+        if action is None and trade_rules.rupee_stop_hit(trade, tick.price):
+            self._close(tick, tick.price, "RUPEE_STOP")
+            return
         if action is None:
             return
         if action.fraction is None:
@@ -245,6 +271,13 @@ class _Sim:
         if action.move_stop_to is not None:
             trade.stop_loss = action.move_stop_to
 
+    def _candle_exit(self, point: DecisionPoint, tick: Tick):
+        action = trade_rules.candle_exit(
+            self.active.trade, point.candle, point.analysis.get("market_structure"), tick.price
+        )
+        if action is not None:
+            self._close(tick, action.price, action.reason)
+
     def _close(self, tick: Tick, price: float, reason: str):
         record = self.active
         trade = record.trade
@@ -254,10 +287,13 @@ class _Sim:
         trade.remaining_qty = 0
         trade.status = TradeStatus.CLOSED
         trade.exit_price, trade.exit_time, trade.exit_reason = fill, tick.time, reason
-        trade.result = SignalResult.WIN if trade.realized_pnl > 0 else SignalResult.LOSS
         record.exit_reason = reason
-        # The live risk manager counts gross P&L (it never sees charges).
-        self.risk.update_after_trade(trade, now=to_ist(tick.time))
+        # As live: with BOOK_CHARGES the result and the loss limits are net.
+        pnl = record.net if settings.BOOK_CHARGES else record.gross
+        trade.result = SignalResult.WIN if pnl > 0 else SignalResult.LOSS
+        self.risk.update_after_trade(
+            trade.model_copy(update={"realized_pnl": pnl}), now=to_ist(tick.time)
+        )
         self.result.trades.append(record)
         self.active = None
 

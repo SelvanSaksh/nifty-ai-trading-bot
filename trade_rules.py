@@ -1,18 +1,20 @@
 """
 Exit rules of an open trade: square-off, stop-loss, the three targets and
-the move of the stop to breakeven after T1; and the one entry rule about
+the moves of the stop: to breakeven after T1, to T1 after T2; and the one entry rule about
 time: a candle that closed too late is not traded.
 
 Pure functions, shared by the live engine (bot.py) and the backtester, so a
 backtest manages trades exactly as the bot does.
 """
+import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional, Tuple, Union
 
 from config import settings
 from models.candle import Candle
 from models.enums import Direction, TradeStatus
+from models.signal import Signal
 from models.trade import Trade
 from utils.helpers import TIMEFRAME_MINUTES, round_to_tick
 from utils.market_time import parse_hhmm, to_ist
@@ -36,7 +38,7 @@ LONG_ONLY = True
 
 @dataclass(frozen=True)
 class ExitAction:
-    reason: str                    # EOD_SQUARE_OFF, STOP_LOSS, TARGET_1, TARGET_2, TARGET_3
+    reason: str                    # EOD_SQUARE_OFF, STOP_LOSS, TARGET_1-3, STRUCTURE_BREAK, TIME_STOP
     price: float                   # price a paper fill is booked at
     fraction: Optional[float]      # partial exit (share of initial qty); None = all
     new_status: Optional[TradeStatus] = None  # status after a partial exit
@@ -70,14 +72,30 @@ def breakeven_stop(trade: Trade) -> Optional[float]:
     return stop if stop < trade.stop_loss else None
 
 
+def t1_lock_stop(trade: Trade) -> Optional[float]:
+    """Target 1 (on the price step) as the stop after T2, or None when the
+    current stop already protects at least that much. For an option trade
+    both are index levels."""
+    stop = round_to_tick(trade.target_1)
+    if trade.direction == Direction.LONG:
+        return stop if stop > trade.stop_loss else None
+    return stop if stop < trade.stop_loss else None
+
+
 def _reached(trade: Trade, price: float, level: float) -> bool:
     if trade.direction == Direction.LONG:
         return price >= level
     return price <= level
 
 
-def next_exit(trade: Trade, price: float, now_utc: datetime) -> Optional[ExitAction]:
-    """What the trade must do at ``price`` (a tick at ``now_utc``), if anything."""
+def next_exit(trade: Trade, price: float, now_utc: datetime, lot: int = 1) -> Optional[ExitAction]:
+    """What the trade must do at ``price`` (a tick at ``now_utc``), if anything.
+
+    ``lot`` is the trade's quantity step. A target whose share of the
+    position is under one lot (one option lot, a few shares) closes all
+    that is left there instead: a position that cannot be split books its
+    profit at T1 rather than riding on toward T3.
+    """
     if square_off_due(trade, now_utc):
         return ExitAction("EOD_SQUARE_OFF", price, None)
 
@@ -91,16 +109,150 @@ def next_exit(trade: Trade, price: float, now_utc: datetime) -> Optional[ExitAct
         return ExitAction("STOP_LOSS", price, None)
 
     if trade.status == TradeStatus.OPEN and _reached(trade, price, trade.target_1):
+        if partial_qty(trade, T1_FRACTION, lot) <= 0:
+            return ExitAction("TARGET_1", trade.target_1, None)
         # The rest of the position can no longer turn into a loss.
         return ExitAction(
             "TARGET_1", trade.target_1, T1_FRACTION, TradeStatus.PARTIAL_1,
             move_stop_to=breakeven_stop(trade),
         )
     if trade.status == TradeStatus.PARTIAL_1 and _reached(trade, price, trade.target_2):
-        return ExitAction("TARGET_2", trade.target_2, T2_FRACTION, TradeStatus.PARTIAL_2)
+        if partial_qty(trade, T2_FRACTION, lot) <= 0:
+            return ExitAction("TARGET_2", trade.target_2, None)
+        # The last part keeps at least T1's profit.
+        return ExitAction(
+            "TARGET_2", trade.target_2, T2_FRACTION, TradeStatus.PARTIAL_2,
+            move_stop_to=t1_lock_stop(trade),
+        )
     if trade.status == TradeStatus.PARTIAL_2 and _reached(trade, price, trade.target_3):
         return ExitAction("TARGET_3", trade.target_3, None)
     return None
+
+
+def rupee_stop_hit(trade: Trade, mark: float) -> bool:
+    """The open position, valued at ``mark`` (the option's own price for an
+    option trade), has lost RUPEE_STOP_MULTIPLE x the loss planned at entry
+    or more (pro rata to what is still open)."""
+    multiple = settings.RUPEE_STOP_MULTIPLE
+    if not multiple or not trade.planned_risk or trade.initial_qty <= 0 or trade.remaining_qty <= 0:
+        return False
+    side = 1 if trade.direction == Direction.LONG else -1
+    loss = side * (trade.entry_price - mark) * trade.remaining_qty
+    return loss >= multiple * trade.planned_risk * trade.remaining_qty / trade.initial_qty
+
+
+def candles_held(trade: Trade, candle: Candle) -> int:
+    """How many candles of ``candle``'s timeframe have closed since the
+    trade opened, ``candle`` included (the signal candle itself: 0)."""
+    minutes = TIMEFRAME_MINUTES.get(candle.timeframe, 15)
+    ended = candle.timestamp + timedelta(minutes=minutes)
+    return max(0, math.ceil((ended - trade.entry_time) / timedelta(minutes=minutes)))
+
+
+def candle_exit(
+    trade: Trade, candle: Candle, structure: Optional[Dict[str, Any]], price: float
+) -> Optional[ExitAction]:
+    """What the trade must do when ``candle`` (of the trade's own symbol)
+    closes, beside the tick rules of ``next_exit``; ``price`` is the price
+    now, the exit is booked at.
+
+    * STRUCTURE_BREAK (REVERSAL_EXIT): a LONG's candle closes below the
+      latest swing low it was entered above, or structure breaks down (BOS
+      or CHoCH) on a candle after the entry. A SHORT mirrors it.
+    * TIME_STOP: T1 not reached after TIME_STOP_CANDLES candles.
+    """
+    if settings.REVERSAL_EXIT and structure:
+        reason = _structure_break(trade, candle, structure)
+        if reason:
+            return ExitAction("STRUCTURE_BREAK", price, None)
+    limit = settings.TIME_STOP_CANDLES
+    if limit and trade.status == TradeStatus.OPEN and candles_held(trade, candle) >= limit:
+        return ExitAction("TIME_STOP", price, None)
+    return None
+
+
+def _structure_break(trade: Trade, candle: Candle, structure: Dict[str, Any]) -> bool:
+    long = trade.direction == Direction.LONG
+    entered = level_entry(trade)
+    swing = structure.get("last_low" if long else "last_high")
+    if swing is not None:
+        if long and entered > swing and candle.close < swing:
+            return True
+        if not long and entered < swing and candle.close > swing:
+            return True
+    last = structure.get("last_break")
+    if last and last.get("direction") == ("down" if long else "up") and last.get("time"):
+        when = datetime.fromisoformat(last["time"])
+        if when.tzinfo is not None:
+            when = when.astimezone(timezone.utc).replace(tzinfo=None)
+        minutes = TIMEFRAME_MINUTES.get(candle.timeframe, 15)
+        # A candle that opened after the signal candle (entries follow its close).
+        return when > trade.entry_time - timedelta(minutes=minutes)
+    return False
+
+
+def tick_away(price: float, side: int, tick: float = 0.05) -> float:
+    """``price`` on the price step, rounded up for ``side`` 1 (down for -1)."""
+    stepped = round_to_tick(price, tick)
+    if side * (stepped - price) < -1e-9:
+        stepped = round(stepped + side * tick, 2)
+    return stepped
+
+
+def targets_from(
+    direction: Direction, entry: float, stop: float, cap: Optional[float] = None
+) -> Tuple[float, float, float]:
+    """T1-T3 of a trade entered at ``entry`` with ``stop``: TARGET_n_R x the
+    risk (entry to stop) beyond the entry, on the price step.
+
+    ``cap`` is the level just short of the nearest resistance (support for
+    a short): T2 and T3 are held back to it, but never short of T1, which
+    always keeps its full TARGET_1_R.
+    """
+    side = 1 if direction == Direction.LONG else -1
+    risk = abs(entry - stop)
+    # On the price step away from the entry: rounding toward it could put
+    # T1 under TARGET_1_R x the risk (and fail MIN_RISK_REWARD).
+    t1, t2, t3 = (
+        tick_away(entry + side * r * risk, side)
+        for r in (settings.TARGET_1_R, settings.TARGET_2_R, settings.TARGET_3_R)
+    )
+    if cap is not None:
+        def held(target: float) -> float:
+            if direction == Direction.LONG:
+                return round_to_tick(max(min(target, cap), t1))
+            return round_to_tick(min(max(target, cap), t1))
+
+        t2, t3 = held(t2), held(t3)
+    return t1, t2, t3
+
+
+def entry_levels(signal: Signal, price: float) -> Union[Tuple[float, float, float], str]:
+    """The targets of ``signal`` entered at ``price`` (the price at the
+    moment of entry, not the candle close it was evaluated at), or why it is
+    no longer entered.
+
+    The stop stays where the chart put it. When the price has moved since
+    the close (``signal.price``), the targets are measured again from the
+    entry, so T1 keeps its TARGET_1_R x the real risk. Not entered: the price
+    is already at or through the stop (the setup failed), or already at or
+    past the signal's T1 (the move is gone).
+    """
+    long = signal.direction == Direction.LONG
+    stop = round_to_tick(signal.stop_loss)
+    if (long and price <= stop) or (not long and price >= stop):
+        return (
+            f"the price {price:,.2f} is already at or through the stop {stop:,.2f}: "
+            "the setup failed before entry"
+        )
+    if (long and price >= signal.target_1) or (not long and price <= signal.target_1):
+        return (
+            f"the price {price:,.2f} is already at or past T1 {signal.target_1:,.2f}: "
+            "the move is gone"
+        )
+    if signal.price is None or price == signal.price:
+        return signal.target_1, signal.target_2, signal.target_3
+    return targets_from(signal.direction, price, stop, signal.target_cap)
 
 
 def partial_qty(trade: Trade, fraction: float, lot: int) -> int:

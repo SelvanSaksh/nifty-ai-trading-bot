@@ -227,9 +227,9 @@ async def test_a_trade_runs_through_all_its_exits():
     # ₹1,000 risk x (0.5 + 0.5 x 0.75 confidence) / 10 points = 87 units.
     assert (t.entry_price, t.initial_qty, record.risk_rupees) == (24000, 87, 870)
     assert (t.exit_t1_qty, t.exit_t2_qty) == (43, 32)
-    # The stop moved to the entry at T1, so the last 12 leave at the first
-    # price at or below it.
-    assert t.stop_loss == 24000
+    # The stop moved to the entry at T1 and up to T1 (24,015) at T2, so the
+    # last 12 leave at the first price at or below it.
+    assert t.stop_loss == 24015
     assert record.exit_reason == "STOP_LOSS" and t.exit_price == 23990
     assert record.gross == 43 * 15 + 32 * 25 - 12 * 10
     assert record.charges == 0
@@ -258,15 +258,18 @@ async def test_an_equity_position_costs_no_more_than_the_capital():
 
 async def test_charges_and_slippage_are_paid_on_every_fill():
     # One exit step per tick, as in the live engine: T1, T2, then T3.
-    rep = Replay(path(24000, 24040, 24040, 24040), [decision(long_setup())])
+    rep = Replay(path(24000, 24050, 24050, 24050), [decision(long_setup())])
     config = exact()
     config.costs = FUTURES
     config.slippage = Slippage(0.01)
     [record] = (await simulate(rep, Variant(), config)).trades
     t = record.trade
     assert t.entry_price == 24002.4  # bought above the price
-    assert t.exit_t1_price == 24012.6  # sold below T1
-    orders = [(1, 24002.4, 87), (-1, 24012.6, 43), (-1, 24022.6, 32), (-1, 24032.6, 12)]
+    # As a live fill: the stop (23,990) stays, the targets are measured
+    # from the real entry (risk 12.40 -> T1 18.60 above it).
+    assert (t.target_1, t.target_2, t.target_3) == (24021.0, 24033.4, 24045.8)
+    assert t.exit_t1_price == 24018.6  # sold below T1
+    orders = [(1, 24002.4, 87), (-1, 24018.6, 43), (-1, 24031.0, 32), (-1, 24043.4, 12)]
     assert record.exit_reason == "TARGET_3"
     assert record.charges == pytest.approx(sum(FUTURES.order_cost(*o) for o in orders))
     assert record.net == pytest.approx(record.gross - record.charges)

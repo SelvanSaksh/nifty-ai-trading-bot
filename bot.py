@@ -13,6 +13,7 @@ from brokers.fyers_broker import FyersBroker
 from brokers.fyers_broker_mock import FyersBroker as MockFyersBroker
 
 import trade_rules
+from backtest.costs import model_for
 from analyzer import WARMUP_DAYS, WARMUP_TIMEFRAMES, Analyzer
 from decision_engine import DecisionEngine
 from risk_manager import RiskManager
@@ -27,6 +28,7 @@ from database import (
     get_recent_signals,
     get_active_symbol_state,
     set_active_symbol_state,
+    get_closed_pnl,
 )
 from notifier import TelegramNotifier
 from models.candle import Candle
@@ -243,6 +245,7 @@ class NiftyBot:
             # Limits and any trade left open survive restarts; the trade is
             # checked against the broker before anything new is allowed.
             await self.risk_manager.load()
+            await self.refresh_balance()
             await self._restore_open_trade()
 
             self.broker.tick_callback = self._on_tick
@@ -1043,7 +1046,9 @@ class NiftyBot:
                 self._option_marks[tick_symbol] = (float(price), received_at)
                 trade = self.active_trade
                 if self.is_running and trade is not None and trade.option_symbol == tick_symbol:
-                    await self._broadcast_pnl()
+                    await self._check_option_rupee_stop(float(price))
+                    if self.active_trade is not None:
+                        await self._broadcast_pnl()
             return
 
         # ``v`` is the day's cumulative traded volume, not this tick's.
@@ -1171,6 +1176,13 @@ class NiftyBot:
         # Save candle to DB
         await save_candle(candle, self.symbol)
 
+        # The open trade first: its candle-close exits (the market turned,
+        # or it has gone nowhere) hold whatever the entry gate says.
+        analysis = None
+        if self.active_trade is not None and self.active_trade.symbol == self.symbol:
+            analysis = await self._analyze_closed(candle)
+            await self._candle_exit(candle, analysis)
+
         stale = trade_rules.stale_close_reason(candle, closed_at)
         if stale is not None:
             can_trade, reason = False, stale
@@ -1188,29 +1200,8 @@ class NiftyBot:
             })
             return
 
-        # Run analysis
-        analysis = await self.analyzer.analyze(candle)
-        # Use the same structure the chart shows (every candle since
-        # STRUCTURE_START) rather than the analyzer's short live buffer.
-        # The filters read its zones, so it must already include this candle:
-        # broker history can lag the close, and a zone this candle broke
-        # would still be in the way. Otherwise the analyzer's own structure
-        # (its buffer through this candle) is kept.
-        try:
-            shared = await self.get_structure(self.symbol, "15m")
-            if not shared["error"] and self._structure_covers(shared, candle):
-                analysis["market_structure"] = {
-                    **shared["summary"],
-                    "zones": shared["zones"],
-                    "last_closed_time": shared["last_closed_time"],
-                }
-            elif not shared["error"]:
-                print(
-                    f"[BOT] Chart structure ends at {shared['last_closed_time']}, before the "
-                    f"{candle.timestamp.isoformat()} candle: using the live buffer's"
-                )
-        except Exception as exc:
-            print(f"[BOT] Market structure unavailable: {exc}")
+        if analysis is None:
+            analysis = await self._analyze_closed(candle)
 
         # Decision engine
         signal = self.decision_engine.evaluate(analysis)
@@ -1236,7 +1227,7 @@ class NiftyBot:
         elif not valid:
             outcome, why = "REJECTED", validation_reason
         else:
-            validation_reason = await self._enter_trade(signal, candle.close)
+            validation_reason = await self._enter_trade(signal, self._entry_price_now(candle))
             if validation_reason is None:
                 await self._record_decision(
                     candle, "ENTERED", f"{signal.direction.value} trade opened", signal, scores
@@ -1249,6 +1240,66 @@ class NiftyBot:
             "reason": validation_reason,
             "signal_score": signal.score
         })
+
+    async def _analyze_closed(self, candle: Candle) -> Dict[str, Any]:
+        """The analysis of a closed candle, with the structure the chart
+        shows (every candle since STRUCTURE_START) rather than the
+        analyzer's short live buffer. The filters and exits read it, so it
+        must already include this candle: broker history can lag the close,
+        and a zone this candle broke would still be in the way. Otherwise
+        the analyzer's own structure (its buffer through this candle) is
+        kept."""
+        analysis = await self.analyzer.analyze(candle)
+        try:
+            shared = await self.get_structure(self.symbol, "15m")
+            if shared and not shared["error"] and self._structure_covers(shared, candle):
+                analysis["market_structure"] = {
+                    **shared["summary"],
+                    "zones": shared["zones"],
+                    "last_closed_time": shared["last_closed_time"],
+                }
+            elif shared and not shared["error"]:
+                print(
+                    f"[BOT] Chart structure ends at {shared['last_closed_time']}, before the "
+                    f"{candle.timestamp.isoformat()} candle: using the live buffer's"
+                )
+        except Exception as exc:
+            print(f"[BOT] Market structure unavailable: {exc}")
+        return analysis
+
+    async def _candle_exit(self, candle: Candle, analysis: Dict[str, Any]):
+        """Close the open trade when ``candle``'s close says so
+        (trade_rules.candle_exit: structure break, time stop)."""
+        async with self._trade_lock:
+            trade = self.active_trade
+            if trade is None or self._trade_frozen or time.monotonic() < self._exit_retry_at:
+                return
+            action = trade_rules.candle_exit(
+                trade, candle, analysis.get("market_structure"), self._entry_price_now(candle)
+            )
+            if action is None:
+                return
+            why = (
+                "the market structure turned against it"
+                if action.reason == "STRUCTURE_BREAK"
+                else f"T1 not reached in {settings.TIME_STOP_CANDLES} candles"
+            )
+            await self.notifier.send(f"↩️ {trade.id}: closing at {action.price} — {why}")
+            await self._exit_trade(action.price, datetime.utcnow(), action.reason)
+
+    #: The last tick counts as "now" for an entry when it is at most this old.
+    ENTRY_PRICE_MAX_AGE = timedelta(seconds=60)
+
+    def _entry_price_now(self, candle: Candle) -> float:
+        """The traded symbol's price at the moment of entry: its last tick
+        (ticks keep arriving while the candle is analysed), else the close."""
+        if (
+            self._last_price
+            and self._last_price_time is not None
+            and datetime.utcnow() - self._last_price_time <= self.ENTRY_PRICE_MAX_AGE
+        ):
+            return float(self._last_price)
+        return candle.close
 
     @staticmethod
     def _structure_covers(shared: Dict[str, Any], candle: Candle) -> bool:
@@ -1340,7 +1391,9 @@ class NiftyBot:
         return -cls._entry_side(trade)
 
     async def _enter_trade(self, signal: Signal, entry_price: float) -> Optional[str]:
-        """Enter a new trade. Returns why it was not entered, or None."""
+        """Enter a new trade at ``entry_price``, the instrument's price now
+        (the index's, for an option trade). Returns why it was not entered,
+        or None."""
         async with self._trade_lock:
             # One position at a time: a second entry would leave the first
             # one untracked (no stop, no exit).
@@ -1358,15 +1411,22 @@ class NiftyBot:
                 )
                 if blocked is not None:
                     return blocked
+            # The price may have moved since the candle closed: the stop
+            # stays, the targets are measured from this entry, and a setup
+            # already through its stop or past T1 is not entered.
+            levels = trade_rules.entry_levels(signal, entry_price)
+            if isinstance(levels, str):
+                return f"Not entered: {levels}"
+            target_1, target_2, target_3 = levels
             if trades_options(self.symbol):
                 # The index is not bought: its at-the-money call is, while
                 # the stop and targets stay index levels (see models/trade.py).
-                planned = await self._plan_option_entry(signal, entry_price, paper)
+                planned = await self._plan_option_entry(signal, entry_price, paper, target_1)
                 if isinstance(planned, str):
                     return planned
                 contract, premium, sized = planned
                 if sized.qty <= 0:
-                    if self._one_option_lot(paper) and sized.over_value_cap():
+                    if sized.refusal or (self._one_option_lot(paper) and sized.over_value_cap()):
                         return f"{describe_contract(contract)} at ₹{premium:,.2f}: {sized.why_zero()}"
                     return (
                         f"{describe_contract(contract)} at ₹{premium:,.2f}: {sized.why_zero()} "
@@ -1390,8 +1450,11 @@ class NiftyBot:
                 )
             else:
                 lot = self.risk_manager.lot_size_for(self.symbol)
+                balance = await self._balance(paper)
                 sized = self.risk_manager.size_position(
-                    signal, entry_price, lot, self.risk_manager.max_position_value(self.symbol)
+                    signal, entry_price, lot,
+                    self.risk_manager.max_position_value(self.symbol, balance),
+                    capital=balance, costs=self._sizing_costs(self.symbol), target_1=target_1,
                 )
                 fill_price = entry_price
             qty = sized.qty
@@ -1409,9 +1472,9 @@ class NiftyBot:
                 # On the exchange price step, so the bot and the broker stop
                 # trigger at the same price.
                 stop_loss=round_to_tick(signal.stop_loss),
-                target_1=signal.target_1,
-                target_2=signal.target_2,
-                target_3=signal.target_3,
+                target_1=target_1,
+                target_2=target_2,
+                target_3=target_3,
                 symbol=self.symbol,
                 symbol_name=self.symbol_name,
                 signal_score=signal.score,
@@ -1422,7 +1485,19 @@ class NiftyBot:
 
             if not paper and not await self._open_live_position(trade):
                 return "Entry order did not fill (see alerts)"
+            if not paper and trade.entry_price != entry_price:
+                # The broker filled away from the price the levels were set
+                # at: the stop stays where the chart put it, the targets are
+                # measured again from the real fill (T1 still 1.5x the risk).
+                trade.target_1, trade.target_2, trade.target_3 = trade_rules.targets_from(
+                    trade.direction, trade.entry_price, trade.stop_loss, signal.target_cap
+                )
 
+            # The loss expected at the stop, for the rupee stop: the
+            # option's estimated loss per unit, else the price distance.
+            per_unit = sized.risk_per_unit if contract is not None else abs(trade.entry_price - trade.stop_loss)
+            trade.planned_risk = round(per_unit * trade.quantity, 2)
+            self._book_charges(trade, entry=True, price=trade.entry_price, qty=trade.quantity)
             self.active_trade = trade
             await save_trade(trade)
             if contract is not None:
@@ -1462,9 +1537,14 @@ class NiftyBot:
             f"Score: {trade.signal_score}/100 | Confidence: {trade.confidence:.0%}"
         )
 
-    async def _plan_option_entry(self, signal: Signal, index_price: float, paper: bool):
+    async def _plan_option_entry(
+        self, signal: Signal, index_price: float, paper: bool, target_1: Optional[float] = None
+    ):
         """(contract, premium, size) of the call bought for ``signal``, or why
-        none is bought."""
+        none is bought. ``target_1`` is the index T1 measured from
+        ``index_price`` (default the signal's)."""
+        if target_1 is None:
+            target_1 = signal.target_1
         if signal.direction != Direction.LONG:
             return (
                 f"{self.symbol_name} is traded with call options only: "
@@ -1484,17 +1564,85 @@ class NiftyBot:
         premium = await self._option_price(contract.symbol, buying=True, allow_mark=False)
         if premium is None:
             return f"No price for {contract.symbol} ({describe_contract(contract)}): not entered"
-        max_value = settings.CAPITAL * settings.MAX_POSITION_LEVERAGE
+        balance = await self._balance(paper)
+        max_value = balance * settings.MAX_POSITION_LEVERAGE
+        costs = self._sizing_costs(self.symbol, option=True)
         if self._one_option_lot(paper):
             sized = self.risk_manager.one_option_lot(
                 premium, contract.lot_size, max_value,
                 stop_distance=abs(index_price - signal.stop_loss),
+                costs=costs, t1_distance=abs(target_1 - index_price),
             )
         else:
             sized = self.risk_manager.size_option_position(
                 signal, premium, index_price, contract.lot_size, max_value,
+                capital=balance, costs=costs, target_1=target_1,
             )
         return contract, premium, sized
+
+    async def _balance(self, paper: bool) -> float:
+        """What positions are sized on: the account balance
+        (SIZE_ON_BALANCE), else CAPITAL."""
+        if not settings.SIZE_ON_BALANCE:
+            return settings.CAPITAL
+        balance = await self._account_balance(paper)
+        return settings.CAPITAL if balance is None else balance
+
+    @staticmethod
+    async def _account_balance(paper: bool) -> Optional[float]:
+        """CAPITAL plus the net P&L of every closed trade of this mode since
+        BALANCE_START; None when the history cannot be read."""
+        try:
+            closed = await get_closed_pnl(paper, settings.BALANCE_START or None)
+        except Exception as exc:
+            print(f"[BOT] Balance unavailable: {exc}")
+            return None
+        return settings.CAPITAL + closed
+
+    async def refresh_balance(self) -> Optional[float]:
+        """Give the risk manager the balance (for the account stop)."""
+        self.risk_manager.balance = await self._account_balance(settings.PAPER_TRADING)
+        return self.risk_manager.balance
+
+    async def reset_drawdown(self) -> Dict[str, Any]:
+        """Restart the account stop's measure from the current balance
+        (POST /api/risk/drawdown/reset)."""
+        balance = await self.refresh_balance()
+        base = self.risk_manager.reset_drawdown()
+        await self.risk_manager.save()
+        await self.notifier.send(
+            f"🔁 Account stop reset: drawdown now measured from ₹{base:,.0f}"
+        )
+        return {"balance": balance, "drawdown_base": base}
+
+    async def _rupee_stop(self, trade: Trade, price: float):
+        """Close ``trade``: its loss passed RUPEE_STOP_MULTIPLE x the plan
+        (the caller holds the trade lock)."""
+        await self.notifier.send(
+            f"🛑 {trade.id}: loss past {settings.RUPEE_STOP_MULTIPLE:g}x the planned "
+            f"₹{trade.planned_risk:,.0f}; closing"
+        )
+        await self._exit_trade(price, datetime.utcnow(), "RUPEE_STOP")
+
+    async def _check_option_rupee_stop(self, premium: float):
+        """The rupee stop of an open option trade, at its own price (the
+        index stop does not see the premium collapse)."""
+        async with self._trade_lock:
+            trade = self.active_trade
+            if (
+                trade is None or not trade.option_symbol
+                or self._trade_frozen or time.monotonic() < self._exit_retry_at
+            ):
+                return
+            if trade_rules.rupee_stop_hit(trade, premium):
+                # The call is sold at its own bid by _execute_exit; the
+                # index level only labels the exit.
+                await self._rupee_stop(trade, self._last_price or trade_rules.level_entry(trade))
+
+    @staticmethod
+    def _sizing_costs(symbol: str, option: bool = False):
+        """The charges sizing counts (with BOOK_CHARGES), else None."""
+        return model_for(symbol, option) if settings.BOOK_CHARGES else None
 
     @staticmethod
     def _one_option_lot(paper: bool) -> bool:
@@ -1693,7 +1841,11 @@ class NiftyBot:
             trade = self.active_trade
             if trade is None or self._trade_frozen or time.monotonic() < self._exit_retry_at:
                 return
-            action = trade_rules.next_exit(trade, current_price, timestamp)
+            action = trade_rules.next_exit(trade, current_price, timestamp, self._lot_of(trade))
+            if action is None and not trade.option_symbol and trade_rules.rupee_stop_hit(trade, current_price):
+                # (An option trade is valued at its own price: _check_option_rupee_stop.)
+                await self._rupee_stop(trade, current_price)
+                return
             if action is None:
                 return
             if action.fraction is None:
@@ -1756,7 +1908,7 @@ class NiftyBot:
         move_stop_to: Optional[float] = None,
     ):
         """Execute partial exit at target (in whole lots), then move the stop
-        if the exit rules say so (breakeven after T1)."""
+        if the exit rules say so (breakeven after T1, T1 after T2)."""
         trade = self.active_trade
         label = "T1" if new_status == TradeStatus.PARTIAL_1 else "T2"
         exit_qty = trade_rules.partial_qty(trade, fraction, self._lot_of(trade))
@@ -1769,7 +1921,7 @@ class NiftyBot:
                 f"🎯 {label} HIT at {price}; {trade.remaining_qty} is too small to split, holding it all"
             )
             if move_stop_to is not None:
-                await self._move_stop(trade, move_stop_to)
+                await self._move_stop(trade, move_stop_to, self._stop_label(new_status))
             await self._broadcast({"type": "partial_exit", "trade": trade.model_dump()})
             return
 
@@ -1785,6 +1937,7 @@ class NiftyBot:
 
         pnl = self._calculate_pnl(trade, price, exit_qty)
         trade.realized_pnl += pnl
+        self._book_charges(trade, entry=False, price=price, qty=exit_qty)
         trade.remaining_qty -= exit_qty
 
         if new_status == TradeStatus.PARTIAL_1:
@@ -1800,10 +1953,15 @@ class NiftyBot:
 
         await save_trade(trade)
         if move_stop_to is not None:
-            await self._move_stop(trade, move_stop_to)
+            await self._move_stop(trade, move_stop_to, self._stop_label(new_status))
         await self._broadcast({"type": "partial_exit", "trade": trade.model_dump()})
 
-    async def _move_stop(self, trade: Trade, stop: float):
+    @staticmethod
+    def _stop_label(status: TradeStatus) -> str:
+        """What a stop moved after this partial exit protects."""
+        return "breakeven" if status == TradeStatus.PARTIAL_1 else "locks in T1"
+
+    async def _move_stop(self, trade: Trade, stop: float, label: str = "breakeven"):
         """Move the open trade's stop to ``stop``. A live trade's stop moves
         only once the broker's stop order has, so both trigger together."""
         if not trade.paper_trade and trade.sl_order_id:
@@ -1821,7 +1979,7 @@ class NiftyBot:
         old = trade.stop_loss
         trade.stop_loss = stop
         await save_trade(trade)
-        await self.notifier.send(f"🛡️ {trade.id}: stop moved from {old} to {stop} (breakeven)")
+        await self.notifier.send(f"🛡️ {trade.id}: stop moved from {old} to {stop} ({label})")
 
     async def _exit_trade(self, price: float, timestamp: datetime, reason: str):
         """Close remaining position (stays open if the broker did not fill)."""
@@ -1837,6 +1995,7 @@ class NiftyBot:
         if exit_qty < trade.remaining_qty:
             # Only part of the exit filled: book that part, retry the rest.
             trade.realized_pnl += self._calculate_pnl(trade, price, exit_qty)
+            self._book_charges(trade, entry=False, price=price, qty=exit_qty)
             trade.remaining_qty -= exit_qty
             await save_trade(trade)
             self._exit_retry_at = time.monotonic() + self.EXIT_RETRY_SECONDS
@@ -1850,6 +2009,7 @@ class NiftyBot:
 
         pnl = self._calculate_pnl(trade, price, exit_qty)
         trade.realized_pnl += pnl
+        self._book_charges(trade, entry=False, price=price, qty=exit_qty)
         trade.remaining_qty = 0
         trade.status = TradeStatus.CLOSED
         trade.exit_price = price
@@ -1892,6 +2052,19 @@ class NiftyBot:
             pending = self._pending_symbol_state
             self._pending_symbol_state = None
             asyncio.ensure_future(self._apply_pending_symbol(pending))
+
+    @staticmethod
+    def _book_charges(trade: Trade, entry: bool, price: float, qty: int):
+        """Take the estimated charges of one fill off the trade's P&L
+        (BOOK_CHARGES): option rates on the premium of an option trade,
+        equity rates for a stock, futures rates for an index paper trade."""
+        if not settings.BOOK_CHARGES or qty <= 0:
+            return
+        model = model_for(trade.symbol, option=bool(trade.option_symbol))
+        buy = (trade.direction == Direction.LONG) == entry
+        cost = round(model.order_cost(1 if buy else -1, price, qty), 2)
+        trade.charges = round(trade.charges + cost, 2)
+        trade.realized_pnl -= cost
 
     def _lot_of(self, trade: Trade) -> int:
         """The traded instrument's lot (an option's own, from the master)."""

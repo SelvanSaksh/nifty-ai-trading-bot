@@ -30,6 +30,26 @@ def _no_entry_filters(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_candle_exits_or_charges(monkeypatch):
+    """The structure-break exit, the time stop and booked charges ship on,
+    but the trade-mechanics tests are written for gross P&L and trades that
+    live through any number of candle closes. tests/test_exits.py switches
+    them back on and checks the shipped defaults."""
+    from config import settings
+
+    monkeypatch.setattr(settings, "REVERSAL_EXIT", False)
+    monkeypatch.setattr(settings, "TIME_STOP_CANDLES", 0)
+    monkeypatch.setattr(settings, "BOOK_CHARGES", False)
+    # Sized on CAPITAL, not on the balance earlier trades of a test leave.
+    monkeypatch.setattr(settings, "SIZE_ON_BALANCE", False)
+    # Risk rules written for trades that run to the price stop and days of
+    # several losses (tests/test_risk_rules.py checks them).
+    monkeypatch.setattr(settings, "MAX_LOSSES_PER_DAY", 0)
+    monkeypatch.setattr(settings, "MAX_DRAWDOWN", 0.0)
+    monkeypatch.setattr(settings, "RUPEE_STOP_MULTIPLE", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _offline_news(monkeypatch):
     """Keep the suite off the network (RSS is only used for news blackouts)."""
     async def _noop(self):

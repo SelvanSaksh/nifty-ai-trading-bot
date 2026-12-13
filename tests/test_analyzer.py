@@ -64,11 +64,12 @@ def test_only_15m_close_is_returned_as_closed_candle():
         "a bare 5m rollover must not trigger the decision cycle"
     )
     assert len(analyzer.candles_5m) == 2  # 9:15 bar (sealed) + 9:20 bar (open)
-    # The first (now-sealed) 5m candle should have been finalized. ATR is
-    # set on any sealed bar; RSI needs 15 closes (None before).
-    assert analyzer.candles_5m[0].atr is not None
+    # The first (now-sealed) 5m candle should have been finalized. VWAP is
+    # set on any sealed bar; ATR needs 15 bars and RSI 15 closes (None before).
+    assert analyzer.candles_5m[0].vwap is not None
+    assert analyzer.candles_5m[0].atr is None
     # The still-open second bar must not have indicators yet.
-    assert analyzer.candles_5m[1].atr is None
+    assert analyzer.candles_5m[1].vwap is None
 
 
 def test_indicators_computed_from_own_timeframe_series():
@@ -83,9 +84,10 @@ def test_indicators_computed_from_own_timeframe_series():
     prices = [100 + i * 0.5 for i in range(61)]
     _feed_ticks(analyzer, start, prices, minutes_per_tick=1)
 
-    # Finalized candles (ATR is set on any sealed bar).
-    sealed_5m = [c for c in analyzer.candles_5m if c.atr is not None]
-    sealed_15m = [c for c in analyzer.candles_15m if c.atr is not None]
+    # Finalized candles (VWAP is set on any sealed bar; Wilder's ATR only
+    # from 15 bars on, which 61 minutes of 15m bars never reach).
+    sealed_5m = [c for c in analyzer.candles_5m if c.vwap is not None]
+    sealed_15m = [c for c in analyzer.candles_15m if c.vwap is not None]
     assert len(sealed_5m) >= 2
     assert len(sealed_15m) >= 2
     # 5m bars seal 3x more often than 15m bars over the same tick stream.
@@ -98,7 +100,6 @@ def test_indicators_computed_from_own_timeframe_series():
     # (differently-sized) set of 5m bars.
     last_5m = sealed_5m[-1]
     last_15m = sealed_15m[-1]
-    assert last_5m.atr != last_15m.atr
     assert last_5m.vwap != last_15m.vwap
 
 

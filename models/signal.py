@@ -25,6 +25,10 @@ class Signal(BaseModel):
     risk_reward: float
     # Close of the candle the signal was evaluated on (None: older records).
     price: Optional[float] = None
+    # Level T2/T3 are held to (just short of the nearest resistance, support
+    # for a short); None when nothing is in the way. Used to re-measure the
+    # targets from a live fill (trade_rules.targets_from).
+    target_cap: Optional[float] = None
     
     ht_filter_passed: bool = True
 

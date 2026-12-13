@@ -75,20 +75,26 @@ def macd(
     signal_line = _smoothed(line, signal, 2 / (signal + 1))
     return float(line[-1]), signal_line, float(line[-1]) - signal_line
 
-def atr(candles: List[Candle], period: int = 14) -> float:
-    """Average True Range."""
-    if len(candles) < period + 1:
-        return candles[-1].high - candles[-1].low if candles else 0.0
-    
-    tr_list = []
-    for i in range(1, len(candles)):
-        high = candles[i].high
-        low = candles[i].low
-        prev_close = candles[i-1].close
-        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
-        tr_list.append(tr)
-    
-    return np.mean(tr_list[-period:])
+def atr(candles: List[Candle], period: int = 14) -> Optional[float]:
+    """Wilder's Average True Range, the standard one (TradingView ta.atr):
+    true range smoothed by Wilder's 1/period, seeded with the mean of the
+    first ``period`` true ranges. None until ``period`` + 1 candles.
+
+    It used to be a plain mean of the last ``period`` true ranges, and the
+    last candle's range on short series. The stop and the targets are
+    measured in it.
+    """
+    if period <= 0 or len(candles) < period + 1:
+        return None
+    high = np.array([c.high for c in candles], dtype=float)
+    low = np.array([c.low for c in candles], dtype=float)
+    close = np.array([c.close for c in candles], dtype=float)
+    tr = np.maximum.reduce([
+        high[1:] - low[1:],
+        np.abs(high[1:] - close[:-1]),
+        np.abs(low[1:] - close[:-1]),
+    ])
+    return _smoothed(tr, period, 1 / period)
 
 def vwap(candles: List[Candle]) -> float:
     """Session VWAP: from the first candle of the newest candle's IST trading

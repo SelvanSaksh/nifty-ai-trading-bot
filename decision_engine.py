@@ -1,8 +1,11 @@
-from typing import Any, Dict, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Union
 from datetime import datetime
 from models.signal import Signal
 from models.enums import Direction
 from config import settings
+import trade_rules
+from utils.helpers import round_to_tick
 
 # Names exactly as utils.patterns.detect_candlestick_patterns reports them.
 BULLISH_PATTERNS = ("hammer", "engulfing_bullish", "morning_star", "piercing_pattern")
@@ -56,19 +59,17 @@ class DecisionEngine:
                 reason=f"HT filter veto: {ht_filter.value} trend, signal was {direction.value}"
             )
         
-        # Stop and targets: ATR multiples from the close the trade is sized
-        # at. No ATR yet (too little history) means no levels, so no trade.
-        atr = candle.atr
-        if not atr or atr <= 0:
-            return self._wait_signal(
-                candle, reason=f"{direction.value} {score}, but no ATR yet: stop and targets cannot be set"
-            )
-        side = 1 if direction == Direction.LONG else -1
-        stop_loss = candle.close - side * settings.STOP_ATR * atr
-        target_1 = candle.close + side * settings.TARGET_1_ATR * atr
-        target_2 = candle.close + side * settings.TARGET_2_ATR * atr
-        target_3 = candle.close + side * settings.TARGET_3_ATR * atr
-        
+        # Stop below the nearest swing low (above the nearest swing high for
+        # a short), targets in multiples of that risk (trade_levels).
+        levels = trade_levels(direction, analysis)
+        if isinstance(levels, str):
+            return self._wait_signal(candle, reason=f"{direction.value} {score}, but {levels}")
+        chasing = chase_reason(direction, candle)
+        if chasing is not None:
+            return self._wait_signal(candle, reason=f"{direction.value} {score}, but {chasing}")
+        stop_loss, target_1, target_2, target_3 = (
+            levels.stop, levels.target_1, levels.target_2, levels.target_3,
+        )
         risk = abs(candle.close - stop_loss)
         reward = abs(target_1 - candle.close)
         risk_reward = reward / risk if risk > 0 else 0
@@ -79,7 +80,7 @@ class DecisionEngine:
 
         confidence = score / 100.0
         
-        reasoning = self._build_reasoning(direction, score, analysis)
+        reasoning = f"{self._build_reasoning(direction, score, analysis)} {levels.basis}"
         
         return Signal(
             # Naive UTC, like every time the API serves (the chart places
@@ -91,11 +92,12 @@ class DecisionEngine:
             confidence=confidence,
             reasoning=reasoning,
             trend_score=long_score if direction == Direction.LONG else short_score,
-            stop_loss=round(stop_loss, 2),
-            target_1=round(target_1, 2),
-            target_2=round(target_2, 2),
-            target_3=round(target_3, 2),
+            stop_loss=stop_loss,
+            target_1=target_1,
+            target_2=target_2,
+            target_3=target_3,
             risk_reward=round(risk_reward, 2),
+            target_cap=levels.cap,
             ht_filter_passed=True
         )
     
@@ -320,3 +322,143 @@ def sr_reason(direction: Direction, analysis: Dict[str, Any], target_1: float) -
             f"the close, before T1 {target_1:,.2f} ({close - target_1:,.2f} away)"
         )
     return None
+
+
+# ── No chasing ────────────────────────────────────────────────────
+
+def chase_reason(direction: Direction, candle) -> Optional[str]:
+    """Why buying (selling) at this candle's close would chase a spike, or
+    None: the close is over CHASE_MAX_EMA20_ATR x ATR beyond EMA 20 on the
+    trade's side, or the candle's range is over CHASE_MAX_CANDLE_ATR x ATR.
+    Needs ATR; without EMA 20 only the candle's range is checked."""
+    atr = candle.atr
+    if not atr or atr <= 0:
+        return None
+    side = 1 if direction == Direction.LONG else -1
+    if candle.ema_20 is not None:
+        stretch = side * (candle.close - candle.ema_20) / atr
+        if stretch > settings.CHASE_MAX_EMA20_ATR:
+            where = "above" if direction == Direction.LONG else "below"
+            return (
+                f"the close {candle.close:,.2f} is {stretch:.1f} ATR {where} EMA 20 "
+                f"{candle.ema_20:,.2f} (more than {settings.CHASE_MAX_EMA20_ATR:g}): "
+                "too stretched to chase"
+            )
+    size = (candle.high - candle.low) / atr
+    if size > settings.CHASE_MAX_CANDLE_ATR:
+        return (
+            f"the signal candle is {size:.1f} ATR long ({candle.high - candle.low:,.2f}, more "
+            f"than {settings.CHASE_MAX_CANDLE_ATR:g}): a spike, too late to chase"
+        )
+    return None
+
+
+# ── Stop-loss and targets ─────────────────────────────────────────
+
+@dataclass(frozen=True)
+class TradeLevels:
+    stop: float
+    target_1: float
+    target_2: float
+    target_3: float
+    basis: str  # how the stop and targets were placed, for the reasoning
+    cap: Optional[float] = None  # what T2/T3 are held to (Signal.target_cap)
+
+
+def protective_swing(direction: Direction, structure: Optional[Dict[str, Any]], close: float) -> Optional[float]:
+    """The swing low a LONG's stop goes under: the low (wick) of the
+    nearest active support zone below ``close``. A SHORT's: the high of the
+    nearest resistance zone above it. None when there is none (or no
+    structure)."""
+    zones = (structure or {}).get("zones") or []
+    if direction == Direction.LONG:
+        lows = [z["bottom"] for z in zones if z["kind"] == "support" and z["bottom"] < close]
+        return max(lows) if lows else None
+    highs = [z["top"] for z in zones if z["kind"] == "resistance" and z["top"] > close]
+    return min(highs) if highs else None
+
+
+def trade_levels(direction: Direction, analysis: Dict[str, Any]) -> Union[TradeLevels, str]:
+    """Stop and targets of a ``direction`` trade entered at the decision
+    candle's close, or why there are none.
+
+    LONG (a SHORT mirrors it):
+    * stop STOP_BUFFER_ATR x ATR under the nearest swing low below the
+      close, but at least STOP_MIN_ATR x ATR from the close;
+    * a swing low that would put the stop more than STOP_MAX_ATR x ATR away
+      means the risk is too wide: no levels, no trade;
+    * no swing low below: STOP_ATR x ATR;
+    * targets TARGET_n_R x the risk (close to stop) above the close; T2 and
+      T3 held TARGET_CAP_BUFFER_ATR x ATR under the nearest resistance zone,
+      never under T1 (trade_rules.targets_from).
+    Levels are on the price step.
+    """
+    candle = analysis["candle"]
+    atr = candle.atr
+    if not atr or atr <= 0:
+        return "no ATR yet: stop and targets cannot be set"
+    close = candle.close
+    side = 1 if direction == Direction.LONG else -1
+    swing_word = "swing low" if direction == Direction.LONG else "swing high"
+    under = "below" if direction == Direction.LONG else "above"
+    swing = protective_swing(direction, analysis.get("market_structure"), close)
+    if swing is None:
+        stop = close - side * settings.STOP_ATR * atr
+        basis = f"no {swing_word} {under}: {settings.STOP_ATR:g} ATR from the close"
+    else:
+        stop = swing - side * settings.STOP_BUFFER_ATR * atr
+        distance = abs(close - stop)
+        if distance > settings.STOP_MAX_ATR * atr:
+            return (
+                f"the nearest {swing_word} {swing:,.2f} puts the stop {distance / atr:.1f} ATR "
+                f"({distance:,.2f}) from the close, more than {settings.STOP_MAX_ATR:g} ATR: "
+                "risk too wide"
+            )
+        if distance < settings.STOP_MIN_ATR * atr:
+            stop = close - side * settings.STOP_MIN_ATR * atr
+            basis = (
+                f"{settings.STOP_MIN_ATR:g} ATR from the close, beyond the near "
+                f"{swing_word} {swing:,.2f}"
+            )
+        else:
+            basis = f"{settings.STOP_BUFFER_ATR:g} ATR {under} the {swing_word} {swing:,.2f}"
+    stop = round_to_tick(stop)
+    risk = abs(close - stop)
+    barrier = nearest_barrier(direction, analysis.get("market_structure"), close)
+    cap = None
+    if barrier is not None:
+        cap = round_to_tick(barrier - side * settings.TARGET_CAP_BUFFER_ATR * atr)
+    full = trade_rules.targets_from(direction, close, stop)
+    targets = trade_rules.targets_from(direction, close, stop, cap)
+    if targets == full:
+        cap = None  # nothing in the way of T3
+        how = f"{settings.TARGET_1_R:g}R / {settings.TARGET_2_R:g}R / {settings.TARGET_3_R:g}R"
+    else:
+        level = "resistance" if direction == Direction.LONG else "support"
+        how = (
+            f"{settings.TARGET_1_R:g}R, then held {under_word(direction)} the {level} "
+            f"{barrier:,.2f} ({targets[1]:,.2f} / {targets[2]:,.2f})"
+        )
+    return TradeLevels(
+        stop, *targets,
+        basis=f"Stop {stop:,.2f} ({basis}, risk {risk:,.2f}); targets {how}.",
+        cap=cap,
+    )
+
+
+def under_word(direction: Direction) -> str:
+    """Where a target is held relative to the level in its way."""
+    return "below" if direction == Direction.LONG else "above"
+
+
+def nearest_barrier(direction: Direction, structure: Optional[Dict[str, Any]], close: float) -> Optional[float]:
+    """Where the move of a ``direction`` trade is likely to stall: the near
+    (body) edge of the nearest resistance zone above ``close`` for a LONG,
+    of the nearest support zone below it for a SHORT. None when there is
+    none (or no structure)."""
+    zones = (structure or {}).get("zones") or []
+    if direction == Direction.LONG:
+        edges = [z["bottom"] for z in zones if z["kind"] == "resistance" and z["top"] >= close]
+        return min(edges) if edges else None
+    edges = [z["top"] for z in zones if z["kind"] == "support" and z["bottom"] <= close]
+    return max(edges) if edges else None

@@ -243,6 +243,10 @@ async def option_bot(db_path, monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "OPTION_DELTA", 1.0)
     monkeypatch.setattr(settings, "CAPITAL", 1_000_000.0)
     monkeypatch.setattr(settings, "RISK_PER_TRADE", 0.01)
+    # Sizing never risks more than the room left before the option loss
+    # limits (₹2,000 a day by default): these lots risk more.
+    monkeypatch.setattr(settings, "OPTION_DAILY_LOSS_LIMIT", 100_000.0)
+    monkeypatch.setattr(settings, "OPTION_WEEKLY_LOSS_LIMIT", 200_000.0)
     await init_db()
 
     async def fetch():
@@ -352,13 +356,21 @@ async def test_targets_are_index_levels_and_t1_moves_the_stop_to_the_index_entry
     assert trade.realized_pnl == pytest.approx((419.5 - 300.5) * 30 + (304.5 - 300.5) * 30)
 
 
-async def test_one_lot_is_not_split_at_t1(option_bot, monkeypatch):
+async def test_one_lot_is_sold_whole_at_t1(option_bot, monkeypatch):
     monkeypatch.setattr(settings, "CAPITAL", 500_000.0)  # 5,000 / 150 -> 1 lot
     await option_bot._enter_trade(signal(), 51012.0)
     trade = option_bot.active_trade
     assert trade.quantity == 30
+    option_bot.broker.quotes[CALL] = {"ltp": 420.0, "bid": 419.5, "ask": 420.5}
+    # The index reaches T1: one lot cannot be split, so all of it is sold,
+    # the call at its bid.
     await option_bot._manage_trade(51240.0, T0 + timedelta(minutes=20))
-    assert (trade.status, trade.remaining_qty, trade.stop_loss) == (TradeStatus.PARTIAL_1, 30, 51012.0)
+    assert option_bot.active_trade is None
+    assert (trade.status, trade.exit_reason, trade.exit_price) == (
+        TradeStatus.CLOSED, "TARGET_1", 419.5,
+    )
+    assert trade.realized_pnl == pytest.approx((419.5 - 300.5) * 30)
+    assert trade.result == SignalResult.WIN
 
 
 async def test_an_exit_without_an_option_price_is_postponed(option_bot):
@@ -446,6 +458,7 @@ async def test_paper_buys_one_lot_whatever_the_risk_rule_allows(option_bot, monk
 
 
 async def test_one_lot_whose_stop_would_break_the_daily_limit_is_refused(option_bot, monkeypatch):
+    shipped_option_limits(monkeypatch)
     monkeypatch.setattr(settings, "OPTION_PAPER_ONE_LOT", True)
     monkeypatch.setattr(settings, "OPTION_DELTA", 0.5)
     monkeypatch.setattr(settings, "CAPITAL", 18_000.0)
@@ -533,7 +546,16 @@ async def test_one_lot_mode_never_applies_live(option_bot, monkeypatch):
     assert option_bot.broker.calls == []
 
 
+def shipped_option_limits(monkeypatch):
+    """The ₹2,000 / ₹5,000 option loss limits (the fixture raises them)."""
+    from config import Settings
+
+    for name in ("OPTION_DAILY_LOSS_LIMIT", "OPTION_WEEKLY_LOSS_LIMIT"):
+        monkeypatch.setattr(settings, name, Settings.model_fields[name].default)
+
+
 async def test_the_loss_limits_still_gate_one_lot_trades(option_bot, monkeypatch):
+    shipped_option_limits(monkeypatch)
     monkeypatch.setattr(settings, "CAPITAL", 18_000.0)
     rm = option_bot.risk_manager
     rm.day = "2026-10-26"
