@@ -321,7 +321,8 @@ async def test_an_oversized_trade_is_skipped(paper_bot):
     # ₹500 risk / ₹100 per share = 5 shares is still a trade...
     assert reason is None
     paper_bot.active_trade = None
-    paper_bot.symbol = "NSE:NIFTY50-INDEX"  # ...but not one 50-unit lot.
+    # An index paper-traded as futures (Nifty 50 and Bank Nifty buy options).
+    paper_bot.symbol = "NSE:FINNIFTY-INDEX"  # ...but not one 50-unit lot.
     assert (await enter(paper_bot, make_signal(stop=700.0), price=800.0)).startswith("Position size 0")
 
 
@@ -348,7 +349,7 @@ async def test_a_stop_is_booked_at_the_price_that_crossed_it(paper_bot):
 
 
 async def test_partial_exits_are_whole_lots(paper_bot):
-    paper_bot.symbol = "NSE:NIFTY50-INDEX"
+    paper_bot.symbol = "NSE:FINNIFTY-INDEX"  # paper futures, lot LOT_SIZE
     await enter(paper_bot, make_signal(stop=24495.0, t1=24510, t2=24520, t3=24530), price=24500.0)
     trade = paper_bot.active_trade
     assert trade.quantity == 200
@@ -361,7 +362,7 @@ async def test_partial_exits_are_whole_lots(paper_bot):
 
 
 async def test_a_single_lot_rides_to_the_next_target(paper_bot):
-    paper_bot.symbol = "NSE:NIFTY50-INDEX"
+    paper_bot.symbol = "NSE:FINNIFTY-INDEX"  # paper futures, lot LOT_SIZE
     await enter(paper_bot, make_signal(stop=24480.0, t1=24510, t2=24520, t3=24530), price=24500.0)
     trade = paper_bot.active_trade
     assert trade.quantity == 50
@@ -440,7 +441,7 @@ async def test_no_stop_means_no_position(live_bot):
 
 
 async def test_an_index_is_never_traded_live(live_bot):
-    live_bot.symbol = "NSE:NIFTY50-INDEX"
+    live_bot.symbol = "NSE:FINNIFTY-INDEX"
     reason = await enter(live_bot)
     assert "cannot be traded live" in reason
     assert live_bot.broker.calls == []

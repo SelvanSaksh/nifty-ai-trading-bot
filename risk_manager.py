@@ -7,6 +7,7 @@ from models.enums import Direction, TradeStatus
 from config import settings
 from features.news import news_monitor
 from database import get_app_state, set_app_state
+from features.option_contracts import trades_options
 from utils.market_time import ist_now, parse_hhmm
 
 #: app_state key the counters are saved under, so a restart cannot reset them.
@@ -45,6 +46,15 @@ class PositionSize:
         )
 
 
+def option_unit_risk(premium: float, stop_distance: float) -> float:
+    """Expected loss of one bought ATM option unit if the index moves
+    ``stop_distance`` against it: OPTION_DELTA (about 0.5) of the move,
+    never more than the premium paid; 0 without a premium."""
+    if premium <= 0:
+        return 0.0
+    return min(premium, settings.OPTION_DELTA * abs(stop_distance))
+
+
 class RiskManager:
     """Enforces pre-trade gates, validates signals, sizes positions.
 
@@ -53,6 +63,9 @@ class RiskManager:
     """
 
     def __init__(self):
+        # The engine's trading symbol (set by the bot): an option-traded
+        # index uses the option loss limits.
+        self.symbol: Optional[str] = None
         self.daily_pnl = 0.0
         self.weekly_pnl = 0.0
         self.trades_today = 0
@@ -138,13 +151,25 @@ class RiskManager:
     # ── Limits ────────────────────────────────────────────────────
 
     @property
+    def trades_options(self) -> bool:
+        """The trading symbol is an index traded by buying its options."""
+        return self.symbol is not None and trades_options(self.symbol)
+
+    @property
     def daily_loss_limit(self) -> float:
-        """Daily P&L (₹, negative) at or below which no new trade opens."""
+        """Daily P&L (₹, negative) at or below which no new trade opens:
+        OPTION_DAILY_LOSS_LIMIT for an option-traded index, else
+        MAX_DAILY_LOSS of CAPITAL."""
+        if self.trades_options:
+            return -settings.OPTION_DAILY_LOSS_LIMIT
         return -settings.CAPITAL * settings.MAX_DAILY_LOSS
 
     @property
     def weekly_loss_limit(self) -> float:
-        """Weekly P&L (₹, negative) at or below which no new trade opens."""
+        """Weekly P&L (₹, negative) at or below which no new trade opens
+        (OPTION_WEEKLY_LOSS_LIMIT for an option-traded index)."""
+        if self.trades_options:
+            return -settings.OPTION_WEEKLY_LOSS_LIMIT
         return -settings.CAPITAL * settings.MAX_WEEKLY_LOSS
 
     @property
@@ -311,10 +336,9 @@ class RiskManager:
         """Lots of a bought index option, sized on the worst case at the
         index stop.
 
-        A bought option cannot lose more than its premium, nor more than the
-        index move (its delta is at most 1), so one unit risks
-        ``min(premium, |index price - index stop|)`` if the index reaches the
-        stop. Time decay and volatility changes are not in that figure.
+        One unit's loss if the index reaches the stop is estimated by
+        ``option_unit_risk``: OPTION_DELTA x the index stop distance, never
+        more than the premium paid.
         The allowed risk is the same as ``size_position``'s (RISK_PER_TRADE,
         scaled 50-100% by confidence); ``max_value`` caps premium x quantity
         (the premium is paid in full). Whole lots only: 0 when one lot is
@@ -324,8 +348,7 @@ class RiskManager:
         confidence = min(1.0, max(0.0, signal.confidence))
         adjusted_risk = risk_amount * (0.5 + 0.5 * confidence)
         lot_size = max(1, int(lot_size))
-        stop_distance = abs(index_price - signal.stop_loss)
-        risk_per_unit = min(premium, stop_distance) if premium > 0 else 0.0
+        risk_per_unit = option_unit_risk(premium, abs(index_price - signal.stop_loss))
 
         def size(qty: int) -> PositionSize:
             return PositionSize(qty, lot_size, premium, adjusted_risk, risk_per_unit, max_value)
@@ -354,17 +377,17 @@ class RiskManager:
         """Exactly one lot of a bought option (paper mode,
         OPTION_PAPER_ONE_LOT), whatever RISK_PER_TRADE allows.
 
-        0 when that lot's premium is over ``max_value``, or when the lot's
-        worst case at the index stop would take the day or the week past its
-        loss limit. The worst case per unit is the one size_option_position
-        uses: ``min(premium, stop_distance)`` (delta at most 1, never more
-        than the premium paid). ``allowed_risk`` is the loss still allowed
-        before the nearer of the two limits; ``now`` is IST wall-clock time.
+        0 when that lot's premium is over ``max_value`` (it cannot be paid
+        for), or when the lot's expected loss at the index stop would take
+        the day or the week past its loss limit. The loss per unit is
+        ``option_unit_risk`` (OPTION_DELTA x stop distance, at most the
+        premium). ``allowed_risk`` is the loss still allowed before the
+        nearer of the two limits; ``now`` is IST wall-clock time.
         """
         if now is None:
             now = ist_now()
         lot_size = max(1, int(lot_size))
-        risk_per_unit = min(premium, stop_distance) if premium > 0 else 0.0
+        risk_per_unit = option_unit_risk(premium, stop_distance)
         daily_room = self.daily_pnl_on(now) - self.daily_loss_limit
         weekly_room = self.weekly_pnl_on(now) - self.weekly_loss_limit
         if weekly_room < daily_room:

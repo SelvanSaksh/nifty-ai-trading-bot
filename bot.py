@@ -105,6 +105,19 @@ class NiftyBot:
     # the quote has no price and that tick is at most this old.
     OPTION_MARK_MAX_AGE = timedelta(seconds=120)
 
+    @property
+    def symbol(self) -> str:
+        return self._symbol
+
+    @symbol.setter
+    def symbol(self, value: str):
+        # The risk manager's loss limits depend on what is traded (an
+        # option-traded index has its own), so it follows every switch.
+        self._symbol = value
+        risk_manager = getattr(self, "risk_manager", None)
+        if risk_manager is not None:
+            risk_manager.symbol = value
+
     def __init__(self):
         mode = settings.BROKER_MODE.strip().lower()
         if mode == "fyers":
@@ -140,7 +153,7 @@ class NiftyBot:
         # inside today's session: the market is live, not just scheduled.
         self._last_live_tick_at: Optional[datetime] = None
 
-        self.symbol: str = settings.TRADING_SYMBOL
+        self.symbol = settings.TRADING_SYMBOL
         self.symbol_name: str = settings.TRADING_SYMBOL_NAME
         # Version of the shared active-symbol state this engine has applied.
         self.symbol_version = 0
@@ -179,7 +192,7 @@ class NiftyBot:
         self.watchlist_quotes: Dict[str, Dict[str, Any]] = {}
         self._all_symbols: List[str] = []
 
-        # Index option trades (Bank Nifty calls): the day's contracts, and the
+        # Index option trades (Nifty / Bank Nifty calls): the day's contracts, and the
         # last tick of every option contract subscribed for a trade:
         # {symbol: (price, received at, naive UTC)}.
         self.option_book = option_book
@@ -1357,8 +1370,9 @@ class NiftyBot:
                         return f"{describe_contract(contract)} at ₹{premium:,.2f}: {sized.why_zero()}"
                     return (
                         f"{describe_contract(contract)} at ₹{premium:,.2f}: {sized.why_zero()} "
-                        f"(worst case per unit: the smaller of the premium and the "
-                        f"{abs(entry_price - signal.stop_loss):,.2f}-point index stop)"
+                        f"(expected loss per unit: {settings.OPTION_DELTA:g} x the "
+                        f"{abs(entry_price - signal.stop_loss):,.2f}-point index stop, "
+                        f"at most the premium)"
                     )
                 option_fields = {
                     "option_symbol": contract.symbol,

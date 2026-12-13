@@ -175,11 +175,11 @@ def signal(stop=50862.0, t1=51237.0, t2=51387.0, t3=51537.0, direction=Direction
 def test_one_lot_over_the_allowed_risk_is_zero_lots(monkeypatch):
     monkeypatch.setattr(settings, "CAPITAL", 100_000.0)
     monkeypatch.setattr(settings, "RISK_PER_TRADE", 0.01)
-    # 150-point stop, premium 600: a unit loses at most 150.
+    # 150-point stop, ATM delta 0.5, premium 600: a unit loses about 75.
     sized = RiskManager().size_option_position(signal(), 600.0, 51012.0, 30, 100_000.0)
-    assert (sized.qty, sized.risk_per_unit, sized.allowed_risk) == (0, 150.0, 1000.0)
+    assert (sized.qty, sized.risk_per_unit, sized.allowed_risk) == (0, 75.0, 1000.0)
     assert sized.why_zero() == (
-        "Position size 0: one lot of 30 risks ₹4,500 to the stop, more than the ₹1,000 allowed"
+        "Position size 0: one lot of 30 risks ₹2,250 to the stop, more than the ₹1,000 allowed"
     )
 
 
@@ -187,13 +187,13 @@ def test_lots_fit_the_risk_and_a_cheap_premium_caps_the_unit_risk(monkeypatch):
     monkeypatch.setattr(settings, "CAPITAL", 1_000_000.0)
     monkeypatch.setattr(settings, "RISK_PER_TRADE", 0.01)
     rm = RiskManager()
-    # ₹10,000 / 150 = 66 units -> 2 lots of 30.
-    assert rm.size_option_position(signal(), 600.0, 51012.0, 30, 1e9).qty == 60
-    # Premium 90 < 150-point stop: at most 90 lost per unit -> 111 -> 3 lots.
-    cheap = rm.size_option_position(signal(), 90.0, 51012.0, 30, 1e9)
-    assert (cheap.risk_per_unit, cheap.qty) == (90.0, 90)
-    # Half confidence halves the allowed risk: 5,000 / 150 = 33 -> 1 lot.
-    assert rm.size_option_position(signal(confidence=0.0), 600.0, 51012.0, 30, 1e9).qty == 30
+    # 0.5 x 150 points = 75 a unit: ₹10,000 / 75 = 133 units -> 4 lots of 30.
+    assert rm.size_option_position(signal(), 600.0, 51012.0, 30, 1e9).qty == 120
+    # Premium 60 < 75: at most 60 lost per unit -> 166 -> 5 lots.
+    cheap = rm.size_option_position(signal(), 60.0, 51012.0, 30, 1e9)
+    assert (cheap.risk_per_unit, cheap.qty) == (60.0, 150)
+    # Half confidence halves the allowed risk: 5,000 / 75 = 66 -> 2 lots.
+    assert rm.size_option_position(signal(confidence=0.0), 600.0, 51012.0, 30, 1e9).qty == 60
 
 
 def test_the_premium_paid_is_capped_by_the_position_limit(monkeypatch):
@@ -236,8 +236,11 @@ async def option_bot(db_path, monkeypatch, tmp_path):
     monkeypatch.setattr(bot_module, "datetime", Clock)
     monkeypatch.setattr(settings, "PAPER_TRADING", True)
     # These engine tests size on the worst case at the index stop; the
-    # fixed one-lot paper mode has its own tests below.
+    # fixed one-lot paper mode has its own tests below. They were written
+    # for a unit loss of the full index move (delta 1); the delta-0.5
+    # estimate has its own tests.
     monkeypatch.setattr(settings, "OPTION_PAPER_ONE_LOT", False)
+    monkeypatch.setattr(settings, "OPTION_DELTA", 1.0)
     monkeypatch.setattr(settings, "CAPITAL", 1_000_000.0)
     monkeypatch.setattr(settings, "RISK_PER_TRADE", 0.01)
     await init_db()
@@ -308,11 +311,12 @@ async def test_no_option_price_means_no_trade(option_bot):
 
 async def test_too_big_a_lot_says_why_in_numbers(option_bot, monkeypatch):
     monkeypatch.setattr(settings, "CAPITAL", 100_000.0)
+    monkeypatch.setattr(settings, "OPTION_DELTA", 0.5)
     reason = await option_bot._enter_trade(signal(), 51012.0)
     assert reason == (
         "BANKNIFTY 24 Nov 2026 51000 CE (lot 30) at ₹300.50: Position size 0: one lot of 30 "
-        "risks ₹4,500 to the stop, more than the ₹1,000 allowed (worst case per unit: the "
-        "smaller of the premium and the 150.00-point index stop)"
+        "risks ₹2,250 to the stop, more than the ₹1,000 allowed (expected loss per unit: "
+        "0.5 x the 150.00-point index stop, at most the premium)"
     )
 
 
@@ -430,10 +434,12 @@ def test_one_lot_mode_is_the_default():
 
 async def test_paper_buys_one_lot_whatever_the_risk_rule_allows(option_bot, monkeypatch):
     monkeypatch.setattr(settings, "OPTION_PAPER_ONE_LOT", True)
-    monkeypatch.setattr(settings, "CAPITAL", 200_000.0)
-    # 1% of 200,000 is 2,000; one lot can lose 150 x 30 = 4,500 at the stop,
-    # within the 5,000 daily loss limit (2.5%), so it is bought anyway.
-    assert await option_bot._enter_trade(signal(), 51012.0) is None
+    monkeypatch.setattr(settings, "OPTION_DELTA", 0.5)
+    monkeypatch.setattr(settings, "CAPITAL", 18_000.0)
+    # 1% of 18,000 is 180; one lot is expected to lose 0.5 x 100 x 30 =
+    # 1,500 at a 100-point stop, within the ₹2,000 option daily loss limit,
+    # so it is bought anyway (₹9,015 of premium fits the ₹18,000).
+    assert await option_bot._enter_trade(signal(stop=50912.0), 51012.0) is None
     trade = option_bot.active_trade
     assert (trade.option_symbol, trade.quantity, trade.entry_price) == (CALL, 30, 300.5)
     assert "(1 lot, fixed paper size)" in option_bot.messages[-1]
@@ -441,15 +447,16 @@ async def test_paper_buys_one_lot_whatever_the_risk_rule_allows(option_bot, monk
 
 async def test_one_lot_whose_stop_would_break_the_daily_limit_is_refused(option_bot, monkeypatch):
     monkeypatch.setattr(settings, "OPTION_PAPER_ONE_LOT", True)
+    monkeypatch.setattr(settings, "OPTION_DELTA", 0.5)
     monkeypatch.setattr(settings, "CAPITAL", 18_000.0)
-    # 150-point index stop, premium 300.5: 150 x 30 = 4,500 at worst, over
-    # the 450 daily loss limit (2.5% of 18,000).
+    # 150-point index stop, premium 300.5: 0.5 x 150 x 30 = 2,250 expected,
+    # over the ₹2,000 option daily loss limit.
     reason = await option_bot._enter_trade(signal(), 51012.0)
     assert reason == (
         "BANKNIFTY 24 Nov 2026 51000 CE (lot 30) at ₹300.50: Position size 0: one lot of 30 "
-        "risks ₹4,500 to the stop, more than the ₹450 left before the daily loss limit "
-        "(₹-450) (worst case per unit: the smaller of the premium and the "
-        "150.00-point index stop)"
+        "risks ₹2,250 to the stop, more than the ₹2,000 left before the daily loss limit "
+        "(₹-2,000) (expected loss per unit: 0.5 x the 150.00-point index stop, at most "
+        "the premium)"
     )
     assert option_bot.active_trade is None
     assert option_bot.broker.subscribed == []
@@ -472,22 +479,23 @@ def test_one_lot_room_counts_today_and_this_week(monkeypatch):
     rm = RiskManager()
     now = datetime(2026, 10, 26, 10, 0)  # Monday, ISO week 44
     rm.day, rm.week = "2026-10-26", "2026-W44"
-    # Daily limit 5,000; 1,000 lost today leaves 4,000 < 4,500 at worst.
-    rm.daily_pnl, rm.weekly_pnl = -1_000.0, -1_000.0
+    # No trading symbol: limits are 2.5% / 5% of 200,000. 3,000 lost today
+    # leaves 2,000 < 0.5 x 150 x 30 = 2,250 expected.
+    rm.daily_pnl, rm.weekly_pnl = -3_000.0, -3_000.0
     sized = rm.one_option_lot(300.0, 30, 200_000.0, stop_distance=150.0, now=now)
     assert sized.qty == 0
     assert sized.why_zero() == (
-        "Position size 0: one lot of 30 risks ₹4,500 to the stop, more than the "
-        "₹4,000 left before the daily loss limit (₹-5,000)"
+        "Position size 0: one lot of 30 risks ₹2,250 to the stop, more than the "
+        "₹2,000 left before the daily loss limit (₹-5,000)"
     )
     # A profit today makes room again.
     rm.daily_pnl, rm.weekly_pnl = 500.0, 500.0
     assert rm.one_option_lot(300.0, 30, 200_000.0, stop_distance=150.0, now=now).qty == 30
-    # The week is the nearer limit: 10,000 weekly, 7,000 already lost.
-    rm.daily_pnl, rm.weekly_pnl = 0.0, -7_000.0
+    # The week is the nearer limit: 10,000 weekly, 8,000 already lost.
+    rm.daily_pnl, rm.weekly_pnl = 0.0, -8_000.0
     sized = rm.one_option_lot(300.0, 30, 200_000.0, stop_distance=150.0, now=now)
     assert sized.qty == 0
-    assert sized.why_zero().endswith("₹3,000 left before the weekly loss limit (₹-10,000)")
+    assert sized.why_zero().endswith("₹2,000 left before the weekly loss limit (₹-10,000)")
     # Counters of an earlier day/week are not today's.
     rm.day, rm.week = "2026-10-19", "2026-W43"
     assert rm.one_option_lot(300.0, 30, 200_000.0, stop_distance=150.0, now=now).qty == 30
@@ -510,8 +518,8 @@ async def test_one_lot_is_refused_when_it_costs_more_than_the_capital(option_bot
         "costs ₹19,500, more than the ₹18,000 position limit"
     )
     assert option_bot.active_trade is None
-    # Exactly at the limit (600 x 30 = 18,000) it buys, with a stop tight
-    # enough (14 points x 30 = 420) for the 450 daily loss limit.
+    # Exactly at the limit (600 x 30 = 18,000) it buys; its stop (14 points
+    # x 30 = 420 at delta 1) is well inside the ₹2,000 option daily limit.
     option_bot.broker.quotes[CALL] = {"ltp": 599.5, "bid": 599.0, "ask": 600.0}
     assert await option_bot._enter_trade(signal(stop=50998.0), 51012.0) is None
     assert option_bot.active_trade.quantity == 30
@@ -530,6 +538,6 @@ async def test_the_loss_limits_still_gate_one_lot_trades(option_bot, monkeypatch
     rm = option_bot.risk_manager
     rm.day = "2026-10-26"
     rm.week = "2026-W44"
-    rm.daily_pnl = -2_100.0  # one losing lot: far past the 450 daily limit
+    rm.daily_pnl = -2_100.0  # past the ₹2,000 option daily limit
     ok, reason = await rm.can_trade(datetime(2026, 10, 26, 11, 0))
-    assert not ok and reason == "Daily loss limit hit: ₹-2,100.00 (limit: ₹-450.00)"
+    assert not ok and reason == "Daily loss limit hit: ₹-2,100.00 (limit: ₹-2,000.00)"

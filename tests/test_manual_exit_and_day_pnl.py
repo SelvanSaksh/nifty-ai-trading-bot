@@ -127,7 +127,7 @@ async def test_a_frozen_trade_is_not_touched(live_bot):
 
 
 async def test_an_exit_after_t1_books_the_rest(paper_bot):
-    paper_bot.symbol = "NSE:NIFTY50-INDEX"
+    paper_bot.symbol = "NSE:FINNIFTY-INDEX"  # paper futures, lot LOT_SIZE
     await enter(paper_bot, make_signal(stop=24495.0, t1=24510, t2=24520, t3=24530), price=24500.0)
     trade = paper_bot.active_trade
     await paper_bot._manage_trade(24510.0, T0 + timedelta(minutes=5))  # T1: 100 of 200 out
@@ -188,7 +188,7 @@ async def test_day_pnl_when_flat(paper_bot):
 
 
 async def test_day_pnl_marks_the_open_trade_to_the_last_price(paper_bot):
-    paper_bot.symbol = "NSE:NIFTY50-INDEX"
+    paper_bot.symbol = "NSE:FINNIFTY-INDEX"  # paper futures, lot LOT_SIZE
     await enter(paper_bot, make_signal(stop=24495.0, t1=24510, t2=24520, t3=24530), price=24500.0)
     trade = paper_bot.active_trade
     await paper_bot._manage_trade(24510.0, T0 + timedelta(minutes=5))  # +1000 booked, 100 open
@@ -202,7 +202,7 @@ async def test_day_pnl_marks_the_open_trade_to_the_last_price(paper_bot):
     assert pnl["unrealized"] == 700.0  # 100 x 7
     assert pnl["total"] == 1700.0 and pnl["marked"] is True
     assert pnl["position"] == {
-        "trade_id": trade.id, "symbol": "NSE:NIFTY50-INDEX", "option_symbol": None,
+        "trade_id": trade.id, "symbol": "NSE:FINNIFTY-INDEX", "option_symbol": None,
         "direction": "LONG",
         "entry_price": 24500.0, "remaining_qty": 100, "price": 24507.0,
         "price_time": (T0 + timedelta(minutes=6)).isoformat(),

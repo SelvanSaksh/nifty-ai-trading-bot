@@ -1,14 +1,15 @@
 """
 Index option contracts, read from the Fyers symbol master.
 
-Bank Nifty cannot be bought: it is an index. The bot reads its signal, stop
-and targets on the index chart and buys a call option of it. This module
-picks that call:
+Nifty 50 and Bank Nifty cannot be bought: they are indices. The bot reads
+the signal, stop and targets on the index chart and buys a call option of
+it. This module picks that call:
 
 - the expiry is the nearest one in the master file that is at least
   ``OPTION_MIN_DAYS_TO_EXPIRY`` calendar days (IST) away. Expiry dates are
-  never computed: Bank Nifty has monthly contracts only, normally on the last
-  Tuesday, and holidays move them (Jan 2027 expires on Monday the 25th);
+  never computed: Nifty has weekly contracts (Tuesdays), Bank Nifty monthly
+  ones only (normally the last Tuesday), and holidays move them (Jan 2027
+  expires on Monday the 25th);
 - the strike is the listed strike nearest the index price (ATM). On an exact
   tie the lower strike is taken, which for a call is the in-the-money one;
 - the lot size and tick size are the contract's own, from the same file.
@@ -39,9 +40,11 @@ from config import settings
 from utils.market_time import to_ist
 
 #: Index the bot trades with options -> its underlying in the symbol master.
-#: Only Bank Nifty: the user trades its calls; other indices keep their
-#: existing (paper futures) handling.
+#: Nifty 50 and Bank Nifty: one lot of their calls is what ₹18,000 can buy
+#: (their futures need far more margin). Other indices keep their existing
+#: (paper futures) handling.
 OPTION_UNDERLYINGS: Dict[str, str] = {
+    "NSE:NIFTY50-INDEX": "NIFTY",
     "NSE:NIFTYBANK-INDEX": "BANKNIFTY",
 }
 

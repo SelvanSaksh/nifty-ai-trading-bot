@@ -95,19 +95,32 @@ class Settings(BaseSettings):
     # exchange lot. Equities (-EQ) always trade in single shares.
     LOT_SIZE: int = 50
 
-    # ── Index options (Bank Nifty is traded by buying its calls) ─
-    # The signal, stop and targets are Bank Nifty index levels; the trade is
-    # the at-the-money call of the nearest monthly expiry at least this many
-    # IST calendar days away (2: never the contract's last trading day or
-    # the day before). Lot and strikes come from the Fyers symbol master.
+    # ── Index options (Nifty 50 and Bank Nifty are traded by buying calls) ─
+    # The signal, stop and targets are index levels; the trade is the
+    # at-the-money call of the nearest expiry (Nifty: weekly, Bank Nifty:
+    # monthly) at least this many IST calendar days away (2: never the
+    # contract's last trading day or the day before). Lot and strikes come
+    # from the Fyers symbol master (Nifty 65, Bank Nifty 30 in Dec 2026).
     OPTION_MIN_DAYS_TO_EXPIRY: int = 2
     # Paper option trades buy exactly 1 lot, ignoring RISK_PER_TRADE (one
     # lot can lose far more than it allows). Refused when one lot's premium
-    # is over CAPITAL x MAX_POSITION_LEVERAGE, or when the lot's worst case
-    # at the index stop (min(premium, stop distance) x lot) would take the
-    # day or the week past its loss limit. False: lots sized on the worst
-    # case at the index stop (size_option_position).
+    # is over CAPITAL x MAX_POSITION_LEVERAGE (you cannot pay for it), or
+    # when the lot's expected loss at the index stop would take the day or
+    # the week past its option loss limit. False: lots sized on that loss
+    # (size_option_position).
     OPTION_PAPER_ONE_LOT: bool = True
+    # An ATM option moves about half as much as the index (delta ~0.5), so
+    # its loss at the index stop is estimated as OPTION_DELTA x the stop
+    # distance per unit, never more than the premium paid. It is only an
+    # estimate: delta grows as the option goes in the money, and time decay
+    # is not in it.
+    OPTION_DELTA: float = 0.5
+    # Loss limits (₹) while an option-traded index is the trading symbol,
+    # instead of MAX_DAILY_LOSS / MAX_WEEKLY_LOSS of CAPITAL: with ₹18,000
+    # one lot can lose ₹1,000-2,000 at the stop, which 2.5% (₹450) never
+    # allows. 2,000 is about one losing lot a day.
+    OPTION_DAILY_LOSS_LIMIT: float = 2_000.0
+    OPTION_WEEKLY_LOSS_LIMIT: float = 5_000.0
     FYERS_SYMBOL_MASTER_URL: str = "https://public.fyers.in/sym_details/NSE_FO.csv"
     
     # ── Server ──────────────────────────────────────────────────
@@ -164,10 +177,13 @@ def public_config() -> dict:
         "trading_end_time": settings.TRADING_END_TIME,
         "square_off_time": settings.SQUARE_OFF_TIME,
         "lot_size": settings.LOT_SIZE,
-        # Index -> what is bought for it (Bank Nifty: its ATM call).
+        # Index -> what is bought for it (its ATM call).
         "option_underlyings": _option_underlyings(),
         "option_min_days_to_expiry": settings.OPTION_MIN_DAYS_TO_EXPIRY,
         "option_paper_one_lot": settings.OPTION_PAPER_ONE_LOT,
+        "option_delta": settings.OPTION_DELTA,
+        "option_daily_loss_limit": settings.OPTION_DAILY_LOSS_LIMIT,
+        "option_weekly_loss_limit": settings.OPTION_WEEKLY_LOSS_LIMIT,
     }
 
 
