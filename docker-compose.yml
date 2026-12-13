@@ -32,6 +32,11 @@ services:
       # Thresholds
       - MIN_SCORE_THRESHOLD=${MIN_SCORE_THRESHOLD:-55}
       - MIN_RISK_REWARD=${MIN_RISK_REWARD:-1.5}
+
+      # Entry filters (false = trade as before them)
+      - SIDEWAYS_FILTER=${SIDEWAYS_FILTER:-true}
+      - SIDEWAYS_ADX_MIN=${SIDEWAYS_ADX_MIN:-20}
+      - SR_FILTER=${SR_FILTER:-true}
       
       # Session
       - TRADING_START_TIME=${TRADING_START_TIME:-09:15}

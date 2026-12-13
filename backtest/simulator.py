@@ -26,8 +26,10 @@ from risk_manager import RiskManager
 from utils.helpers import round_to_tick
 from utils.market_time import to_ist
 
-#: Scoring ingredients that can be switched off one at a time (ablation).
-COMPONENTS = ("trend", "vwap", "rsi", "macd", "patterns", "advanced", "ht_filter")
+#: Scoring ingredients and entry filters that can be switched off one at a
+#: time (ablation). "sideways" and "sr" are the decision engine's filters;
+#: they only apply when settings.SIDEWAYS_FILTER / SR_FILTER are on.
+COMPONENTS = ("trend", "vwap", "rsi", "macd", "patterns", "advanced", "ht_filter", "sideways", "sr")
 
 
 class BacktestRiskManager(RiskManager):
@@ -50,6 +52,11 @@ class Variant:
         if component not in COMPONENTS:
             raise ValueError(f"unknown component {component!r}; one of {', '.join(COMPONENTS)}")
         return cls(f"no_{component}", frozenset({component}))
+
+    @classmethod
+    def without_filters(cls) -> "Variant":
+        """The strategy as it was before the sideways and S/R filters."""
+        return cls("no_filters", frozenset({"sideways", "sr"}))
 
 
 @dataclass
@@ -125,6 +132,10 @@ class _Sim:
         self.costs = config.costs or preset_for(config.symbol)
         self.active: Optional[TradeRecord] = None
         self.result = Result(variant, [])
+        self.engine = DecisionEngine(
+            sideways_filter=settings.SIDEWAYS_FILTER and "sideways" not in variant.disabled,
+            sr_filter=settings.SR_FILTER and "sr" not in variant.disabled,
+        )
 
     def _skip(self, reason: str):
         self.result.skipped[reason] = self.result.skipped.get(reason, 0) + 1
@@ -177,7 +188,7 @@ class _Sim:
             self._skip(reason.split(":")[0].split(" (")[0])
             return
         analysis = _apply_variant(point, self.variant)
-        signal = DecisionEngine().evaluate(analysis)
+        signal = self.engine.evaluate(analysis)
         if signal.direction != Direction.WAIT:
             self.result.signals += 1
         valid, _ = self.risk.validate_signal(signal)

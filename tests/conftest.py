@@ -18,6 +18,18 @@ def _test_capital(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_entry_filters(monkeypatch):
+    """The sideways and S/R filters ship on, but most tests feed hand-made
+    setups without market structure or ADX, which the filters (rightly)
+    refuse. Tests of the filters switch them back on; test_entry_filters.py
+    checks the shipped defaults."""
+    from config import settings
+
+    monkeypatch.setattr(settings, "SIDEWAYS_FILTER", False)
+    monkeypatch.setattr(settings, "SR_FILTER", False)
+
+
+@pytest.fixture(autouse=True)
 def _offline_news(monkeypatch):
     """Keep the suite off the network (RSS is only used for news blackouts)."""
     async def _noop(self):

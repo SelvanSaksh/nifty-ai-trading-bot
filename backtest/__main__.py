@@ -102,6 +102,9 @@ async def _main(args) -> int:
     for component in COMPONENTS:
         variant = Variant.without(component)
         results[variant.name] = await simulate(rep, variant, config)
+    # Both filters off: the strategy before them, to compare against.
+    old = Variant.without_filters()
+    results[old.name] = await simulate(rep, old, config)
     print()
     print(render(results["baseline"], trade_from, last, midpoint))
     print()

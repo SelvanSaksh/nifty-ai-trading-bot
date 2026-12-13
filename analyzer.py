@@ -6,7 +6,7 @@ from models.enums import Direction
 from utils import indicators
 from utils.helpers import session_bar_start, timeframe_label
 from utils.patterns import detect_candlestick_patterns
-from utils.market_structure import analyze_structure, closed_candles
+from utils.market_structure import analyze_structure
 from features.options import options_analyzer
 from features.news import news_monitor
 
@@ -143,10 +143,11 @@ class Analyzer:
         # Market context
         market_context = await self._get_market_context()
 
-        # HH/HL/LH/LL structure from closed 15m candles only. Informational:
-        # "tradeable" is False in a ranging (mixed) market.
-        closed_15m = closed_candles(self.candles_15m, 15, datetime.utcnow())
-        market_structure = analyze_structure(closed_15m).summary()
+        # HH/HL/LH/LL structure and S/R zones of the closed 15m candles up to
+        # this one; "tradeable" is False in a ranging (mixed) market. It used
+        # to filter by the wall clock, which in a backtest kept the one-tick
+        # bar still forming. The sideways and S/R filters read it.
+        market_structure = analyze_structure(series).decision_summary()
         
         return {
             "candle": candle,

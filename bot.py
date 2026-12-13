@@ -1179,10 +1179,23 @@ class NiftyBot:
         analysis = await self.analyzer.analyze(candle)
         # Use the same structure the chart shows (every candle since
         # STRUCTURE_START) rather than the analyzer's short live buffer.
+        # The filters read its zones, so it must already include this candle:
+        # broker history can lag the close, and a zone this candle broke
+        # would still be in the way. Otherwise the analyzer's own structure
+        # (its buffer through this candle) is kept.
         try:
             shared = await self.get_structure(self.symbol, "15m")
-            if not shared["error"]:
-                analysis["market_structure"] = shared["summary"]
+            if not shared["error"] and self._structure_covers(shared, candle):
+                analysis["market_structure"] = {
+                    **shared["summary"],
+                    "zones": shared["zones"],
+                    "last_closed_time": shared["last_closed_time"],
+                }
+            elif not shared["error"]:
+                print(
+                    f"[BOT] Chart structure ends at {shared['last_closed_time']}, before the "
+                    f"{candle.timestamp.isoformat()} candle: using the live buffer's"
+                )
         except Exception as exc:
             print(f"[BOT] Market structure unavailable: {exc}")
 
@@ -1223,6 +1236,17 @@ class NiftyBot:
             "reason": validation_reason,
             "signal_score": signal.score
         })
+
+    @staticmethod
+    def _structure_covers(shared: Dict[str, Any], candle: Candle) -> bool:
+        """True when ``shared`` (get_structure) was built through ``candle``."""
+        last = shared.get("last_closed_time")
+        if not last:
+            return False
+        try:
+            return datetime.fromisoformat(last) >= candle.timestamp
+        except (TypeError, ValueError):
+            return False
 
     async def _scores_while_blocked(self, candle: Candle) -> Optional[Tuple[int, int]]:
         """(long, short) scores of a candle the risk gate blocked, or None if

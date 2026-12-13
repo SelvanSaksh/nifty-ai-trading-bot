@@ -57,6 +57,16 @@ class Settings(BaseSettings):
     TARGET_2_ATR: float = 2.5
     TARGET_3_ATR: float = 3.5
 
+    # ── Entry filters (decision_engine; switch off to trade as before) ─
+    # Sideways: no trade while the 15m market structure has no confirmed
+    # trend (ranging / mixed swings), or while ADX is below SIDEWAYS_ADX_MIN.
+    SIDEWAYS_FILTER: bool = True
+    SIDEWAYS_ADX_MIN: float = 20.0
+    # Support / resistance: no trade when the nearest resistance zone (support
+    # for a short) begins before target 1, or the close is inside it. The
+    # zones are the chart's.
+    SR_FILTER: bool = True
+
     # Largest equity (-EQ) position, as a multiple of CAPITAL: 1.0 buys no
     # more shares than the capital pays for. Index paper trades simulate
     # futures (margin) and are not capped.
@@ -144,6 +154,9 @@ def public_config() -> dict:
         "min_risk_reward": settings.MIN_RISK_REWARD,
         "stop_atr": settings.STOP_ATR,
         "target_atr": [settings.TARGET_1_ATR, settings.TARGET_2_ATR, settings.TARGET_3_ATR],
+        "sideways_filter": settings.SIDEWAYS_FILTER,
+        "sideways_adx_min": settings.SIDEWAYS_ADX_MIN,
+        "sr_filter": settings.SR_FILTER,
         "max_position_leverage": settings.MAX_POSITION_LEVERAGE,
         "primary_timeframe": settings.PRIMARY_TIMEFRAME,
         "higher_timeframe": settings.HIGHER_TIMEFRAME,

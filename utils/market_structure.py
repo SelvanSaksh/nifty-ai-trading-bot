@@ -195,6 +195,15 @@ class MarketStructure:
             "last_low": self.last_low.price if self.last_low else None,
         }
 
+    def decision_summary(self) -> Dict[str, Any]:
+        """``summary`` plus what the decision filters read: the active S/R
+        zones (as ``to_dict`` gives them) and the last closed candle's time."""
+        return {
+            **self.summary(),
+            "zones": [z.to_dict() for z in self.zones],
+            "last_closed_time": _iso(self.last_closed_time),
+        }
+
     def to_dict(self, since: Optional[datetime] = None) -> Dict[str, Any]:
         """``since`` limits swings and breaks to those a chart starting there
         can show (a break counts when its closing candle is in view)."""

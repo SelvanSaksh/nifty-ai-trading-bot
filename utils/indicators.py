@@ -111,39 +111,39 @@ def vwap(candles: List[Candle]) -> float:
     
     return cum_tp_vol / cum_vol if cum_vol > 0 else typical_prices[-1]
 
-def adx(candles: List[Candle], period: int = 14) -> float:
-    """Average Directional Index."""
-    if len(candles) < period * 2:
-        return 25.0  # Neutral
-    
-    highs = [c.high for c in candles]
-    lows = [c.low for c in candles]
-    closes = [c.close for c in candles]
-    
-    plus_dm = []
-    minus_dm = []
-    tr_list = []
-    
-    for i in range(1, len(candles)):
-        up_move = highs[i] - highs[i-1]
-        down_move = lows[i-1] - lows[i]
-        
-        plus_dm.append(up_move if up_move > down_move and up_move > 0 else 0)
-        minus_dm.append(down_move if down_move > up_move and down_move > 0 else 0)
-        
-        tr = max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i-1]),
-            abs(lows[i] - closes[i-1])
-        )
-        tr_list.append(tr)
-    
-    atr_val = np.mean(tr_list[-period:])
-    plus_di = 100 * np.mean(plus_dm[-period:]) / atr_val if atr_val > 0 else 0
-    minus_di = 100 * np.mean(minus_dm[-period:]) / atr_val if atr_val > 0 else 0
-    
-    dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di) if (plus_di + minus_di) > 0 else 0
-    return np.mean([dx] * period)  # Smoothed DX
+def adx(candles: List[Candle], period: int = 14) -> Optional[float]:
+    """Wilder's Average Directional Index, the standard one (TradingView
+    ta.dmi): true range and +DM / -DM smoothed by Wilder's 1/period, each
+    seeded with the mean of its first ``period`` values; DX from the two
+    DIs; ADX = DX smoothed the same way. None until 2 x ``period`` candles.
+    A flat stretch (true range 0) reads DI 0.
+
+    It used to be a single unsmoothed DX of the last ``period`` bars, and a
+    made-up 25 on short series.
+    """
+    if period <= 0 or len(candles) < 2 * period:
+        return None
+    high = np.array([c.high for c in candles], dtype=float)
+    low = np.array([c.low for c in candles], dtype=float)
+    close = np.array([c.close for c in candles], dtype=float)
+    up = high[1:] - high[:-1]
+    down = low[:-1] - low[1:]
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    tr = np.maximum.reduce([
+        high[1:] - low[1:],
+        np.abs(high[1:] - close[:-1]),
+        np.abs(low[1:] - close[:-1]),
+    ])
+    alpha = 1 / period
+    tr_avg = _smoothed_series(tr, period, alpha)
+    safe_tr = np.where(tr_avg > 0, tr_avg, 1.0)
+    plus_di = np.where(tr_avg > 0, 100 * _smoothed_series(plus_dm, period, alpha) / safe_tr, 0.0)
+    minus_di = np.where(tr_avg > 0, 100 * _smoothed_series(minus_dm, period, alpha) / safe_tr, 0.0)
+    total = plus_di + minus_di
+    dx = 100 * np.abs(plus_di - minus_di) / np.where(total > 0, total, 1.0)
+    return _smoothed(dx, period, alpha)
+
 
 def bollinger_bands(closes: List[float], period: int = 20, std_dev: int = 2) -> tuple:
     """Upper and lower Bollinger Bands."""
