@@ -10,6 +10,9 @@ from utils.helpers import round_to_tick
 # Names exactly as utils.patterns.detect_candlestick_patterns reports them.
 BULLISH_PATTERNS = ("hammer", "engulfing_bullish", "morning_star", "piercing_pattern")
 BEARISH_PATTERNS = ("shooting_star", "engulfing_bearish", "evening_star", "dark_cloud_cover")
+# Detected but not scored (the backtest's `patterns` command tries them).
+UNSCORED_BULLISH = ("harami_bullish", "three_white_soldiers")
+UNSCORED_BEARISH = ("harami_bearish", "three_black_crows")
 
 class DecisionEngine:
     """
@@ -17,8 +20,12 @@ class DecisionEngine:
     Scores LONG and SHORT independently on ~100-point scale.
     """
     
-    def __init__(self, sideways_filter: Optional[bool] = None, sr_filter: Optional[bool] = None):
+    def __init__(self, sideways_filter: Optional[bool] = None, sr_filter: Optional[bool] = None,
+                 bullish_patterns=BULLISH_PATTERNS, bearish_patterns=BEARISH_PATTERNS):
         self.min_threshold = settings.MIN_SCORE_THRESHOLD
+        # The patterns that score (the backtest compares other sets).
+        self.bullish_patterns = tuple(bullish_patterns)
+        self.bearish_patterns = tuple(bearish_patterns)
         # None: follow settings.SIDEWAYS_FILTER / SR_FILTER at every evaluate
         # (the backtest passes them explicitly to compare variants).
         self.sideways_filter = sideways_filter
@@ -156,7 +163,7 @@ class DecisionEngine:
 
         # Candlestick patterns (max 15)
         for p in patterns:
-            if p in BULLISH_PATTERNS:
+            if p in self.bullish_patterns:
                 score += 15
                 break
         
@@ -206,7 +213,7 @@ class DecisionEngine:
 
         # Patterns (max 15)
         for p in patterns:
-            if p in BEARISH_PATTERNS:
+            if p in self.bearish_patterns:
                 score += 15
                 break
         
