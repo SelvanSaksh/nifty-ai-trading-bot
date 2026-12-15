@@ -138,6 +138,47 @@ def render_ablation(results: Dict[str, Result], midpoint: datetime) -> str:
     return "\n".join(lines)
 
 
+def _fingerprint(records: List[TradeRecord]) -> list:
+    """What a trade list did (ids differ between runs)."""
+    return [(r.trade.entry_time, str(r.trade.direction), round(r.net, 2)) for r in records]
+
+
+def render_patterns(results: Dict[str, Result], midpoint: datetime, seen: Dict[str, int]) -> str:
+    """Each scored pattern dropped and each unscored one added, against the
+    baseline, in both halves. A pattern helps only if dropping it loses
+    money (or adding it makes money) in *both* halves."""
+    base = results["baseline"]
+    b1, b2 = (stats(part) for part in split(base.trades, midpoint))
+    lines = [
+        "Patterns: net Rs per variant (chg = change vs baseline; seen = 15m candles showing it)",
+        f"{'variant':<26} {'seen':>5} {'trades':>6} {'net 1st half':>13} {'chg':>9} "
+        f"{'net 2nd half':>13} {'chg':>9}  verdict",
+        f"{'baseline (the 8 scored)':<26} {'':>5} {len(base.trades):>6} {b1.net:>13,.0f} {'':>9} {b2.net:>13,.0f}",
+    ]
+    for name, result in results.items():
+        if name == "baseline":
+            continue
+        s1, s2 = (stats(part) for part in split(result.trades, midpoint))
+        d1, d2 = s1.net - b1.net, s2.net - b2.net
+        pattern = name.split("_", 1)[1] if name != "no_patterns" else ""
+        changed = _fingerprint(result.trades) != _fingerprint(base.trades)
+        if not changed:
+            verdict = "no effect (never changed a trade)"
+        elif min(s1.trades, s2.trades, b1.trades, b2.trades) < MIN_TRADES_FOR_VERDICT:
+            verdict = "too few trades"
+        elif name.startswith("add_"):
+            verdict = "helps (add?)" if d1 > 0 and d2 > 0 else (
+                "hurts (keep out)" if d1 < 0 and d2 < 0 else "unclear (keep out)")
+        else:
+            verdict = "helps (keep)" if d1 < 0 and d2 < 0 else (
+                "hurts (drop?)" if d1 > 0 and d2 > 0 else "unclear")
+        lines.append(
+            f"{name:<26} {seen.get(pattern, '') if pattern else '':>5} {len(result.trades):>6} "
+            f"{s1.net:>13,.0f} {d1:>+9,.0f} {s2.net:>13,.0f} {d2:>+9,.0f}  {verdict}"
+        )
+    return "\n".join(lines)
+
+
 def write_trades(path: Path, records: List[TradeRecord]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as fh:

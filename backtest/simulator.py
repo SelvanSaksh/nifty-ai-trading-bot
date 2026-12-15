@@ -20,7 +20,9 @@ from backtest.costs import CostModel, Slippage, preset_for
 from backtest.replay import DecisionPoint, Replay, Tick
 from config import settings
 from features.instruments import instrument_book
-from decision_engine import DecisionEngine
+from decision_engine import (
+    BEARISH_PATTERNS, BULLISH_PATTERNS, UNSCORED_BEARISH, UNSCORED_BULLISH, DecisionEngine,
+)
 from models.enums import Direction, SignalResult, TradeStatus
 from models.trade import Trade
 from risk_manager import RiskManager
@@ -47,6 +49,22 @@ class BacktestRiskManager(RiskManager):
 class Variant:
     name: str = "baseline"
     disabled: FrozenSet[str] = frozenset()
+    # Scored patterns ignored, and unscored ones scored (15 points, like
+    # the others).
+    drop_patterns: FrozenSet[str] = frozenset()
+    add_patterns: FrozenSet[str] = frozenset()
+
+    @classmethod
+    def without_pattern(cls, pattern: str) -> "Variant":
+        if pattern not in BULLISH_PATTERNS + BEARISH_PATTERNS:
+            raise ValueError(f"{pattern!r} is not a scored pattern")
+        return cls(f"no_{pattern}", drop_patterns=frozenset({pattern}))
+
+    @classmethod
+    def with_pattern(cls, pattern: str) -> "Variant":
+        if pattern not in UNSCORED_BULLISH + UNSCORED_BEARISH:
+            raise ValueError(f"{pattern!r} is not an unscored pattern")
+        return cls(f"add_{pattern}", add_patterns=frozenset({pattern}))
 
     @classmethod
     def without(cls, component: str) -> "Variant":
@@ -101,7 +119,7 @@ class Result:
 
 def _apply_variant(point: DecisionPoint, variant: Variant) -> dict:
     """The analysis as the variant sees it."""
-    if not variant.disabled:
+    if not variant.disabled and not variant.drop_patterns:
         return point.analysis
     analysis = dict(point.analysis)
     candle = analysis["candle"].model_copy()
@@ -116,6 +134,8 @@ def _apply_variant(point: DecisionPoint, variant: Variant) -> dict:
         candle.macd_hist = None
     if "patterns" in off:
         analysis["patterns"] = []
+    elif variant.drop_patterns:
+        analysis["patterns"] = [p for p in analysis["patterns"] or [] if p not in variant.drop_patterns]
     if "advanced" in off:
         analysis["divergence"] = analysis["fvg"] = analysis["liquidity_sweep"] = None
     if "ht_filter" in off:
@@ -139,6 +159,8 @@ class _Sim:
         self.engine = DecisionEngine(
             sideways_filter=settings.SIDEWAYS_FILTER and "sideways" not in variant.disabled,
             sr_filter=settings.SR_FILTER and "sr" not in variant.disabled,
+            bullish_patterns=BULLISH_PATTERNS + tuple(p for p in UNSCORED_BULLISH if p in variant.add_patterns),
+            bearish_patterns=BEARISH_PATTERNS + tuple(p for p in UNSCORED_BEARISH if p in variant.add_patterns),
         )
 
     def _skip(self, reason: str):

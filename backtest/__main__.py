@@ -4,6 +4,7 @@ Backtest the bot's strategy on 1-minute history.
     python -m backtest fetch  --from 2025-01-01 --to 2026-10-23
     python -m backtest run    --from 2025-01-01 --to 2026-10-23
     python -m backtest ablate --from 2025-01-01 --to 2026-10-23
+    python -m backtest patterns --from 2025-01-01 --to 2026-10-23
 
 Dates are IST calendar days. ``fetch`` needs a valid Fyers login; the other
 commands read the cached CSV (data/backtest/) and never touch the network.
@@ -19,8 +20,9 @@ from analyzer import WARMUP_DAYS
 from backtest import data
 from backtest.costs import PRESETS, Slippage
 from backtest.replay import replay
-from backtest.report import render, render_ablation, write_trades
+from backtest.report import render, render_ablation, render_patterns, write_trades
 from backtest.simulator import COMPONENTS, Settings, Variant, simulate
+from decision_engine import BEARISH_PATTERNS, BULLISH_PATTERNS, UNSCORED_BEARISH, UNSCORED_BULLISH
 from config import settings
 
 RESULTS_DIR = data.CACHE_DIR / "results"
@@ -34,7 +36,7 @@ def _ist_day(text: str) -> datetime:
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m backtest", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=("fetch", "run", "ablate"))
+    p.add_argument("command", choices=("fetch", "run", "ablate", "patterns"))
     p.add_argument("--symbol", default=settings.TRADING_SYMBOL)
     p.add_argument("--from", dest="start", help="first IST day, YYYY-MM-DD")
     p.add_argument("--to", dest="end", help="last IST day, YYYY-MM-DD (default: today)")
@@ -96,6 +98,27 @@ async def _main(args) -> int:
         out = RESULTS_DIR / f"trades_{stamp}.csv"
         write_trades(out, result.trades)
         print(f"\nTrades: {out}")
+        return 0
+
+    if args.command == "patterns":
+        results = {"baseline": await simulate(rep, Variant(), config)}
+        results["no_patterns"] = await simulate(rep, Variant.without("patterns"), config)
+        for pattern in BULLISH_PATTERNS + BEARISH_PATTERNS:
+            variant = Variant.without_pattern(pattern)
+            results[variant.name] = await simulate(rep, variant, config)
+        for pattern in UNSCORED_BULLISH + UNSCORED_BEARISH:
+            variant = Variant.with_pattern(pattern)
+            results[variant.name] = await simulate(rep, variant, config)
+        seen: dict = {}
+        for point in rep.decisions:
+            if point.candle.timestamp < trade_from:
+                continue
+            for p in point.analysis.get("patterns") or []:
+                seen[p] = seen.get(p, 0) + 1
+        print()
+        print(render(results["baseline"], trade_from, last, midpoint))
+        print()
+        print(render_patterns(results, midpoint, seen))
         return 0
 
     results = {"baseline": await simulate(rep, Variant(), config)}

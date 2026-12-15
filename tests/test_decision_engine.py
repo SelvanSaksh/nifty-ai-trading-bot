@@ -73,3 +73,47 @@ class TestPatternScoring:
         )
         one = engine._score_long({"candle": candle, "patterns": ["hammer"]})
         assert both == one
+
+
+class TestPatternVariants:
+    """The backtest's `patterns` command: drop one scored pattern, or score
+    one of the unscored ones. The live engine's sets are unchanged."""
+
+    def test_the_live_engine_scores_only_the_eight(self):
+        engine = DecisionEngine()
+        assert engine.bullish_patterns == BULLISH_PATTERNS
+        assert engine.bearish_patterns == BEARISH_PATTERNS
+        candle = PIERCING[-1]
+        for p in ("harami_bullish", "three_white_soldiers"):
+            assert engine._score_long({"candle": candle, "patterns": [p]}) == \
+                engine._score_long({"candle": candle, "patterns": []})
+
+    def test_an_added_pattern_scores_15(self):
+        from backtest.replay import Replay
+        from backtest.simulator import Settings, Variant, _Sim
+
+        sim = _Sim(Replay(ticks=[], decisions=[]), Variant.with_pattern("three_black_crows"),
+                   Settings(symbol="NSE:SBIN-EQ"))
+        candle = DARK_CLOUD[-1]
+        assert sim.engine._score_short({"candle": candle, "patterns": ["three_black_crows"]}) - \
+            sim.engine._score_short({"candle": candle, "patterns": []}) == 15
+        # ...on its own side only.
+        assert "three_black_crows" not in sim.engine.bullish_patterns
+
+    def test_a_dropped_pattern_is_hidden_from_the_engine(self):
+        from backtest.replay import DecisionPoint
+        from backtest.simulator import Variant, _apply_variant
+
+        point = DecisionPoint(tick_index=0, candle=PIERCING[-1], analysis={
+            "candle": PIERCING[-1], "patterns": ["hammer", "piercing_pattern"]})
+        seen = _apply_variant(point, Variant.without_pattern("hammer"))
+        assert seen["patterns"] == ["piercing_pattern"]
+        assert point.analysis["patterns"] == ["hammer", "piercing_pattern"]   # not mutated
+
+    def test_only_known_patterns_are_accepted(self):
+        from backtest.simulator import Variant
+
+        with pytest.raises(ValueError):
+            Variant.without_pattern("harami_bullish")     # not scored: nothing to drop
+        with pytest.raises(ValueError):
+            Variant.with_pattern("hammer")                # already scored
