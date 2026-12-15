@@ -50,6 +50,68 @@ def _no_candle_exits_or_charges(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _default_watchlist():
+    """The watchlist is process-wide (saved per database): each test starts
+    from the defaults."""
+    from features.watchlist import watchlist_manager
+
+    watchlist_manager._items = watchlist_manager._defaults()
+    yield
+    watchlist_manager._items = watchlist_manager._defaults()
+
+
+#: Offline symbol masters for the tests: the default watchlist stocks (and
+#: SBIN, the trade-mechanics tests' stock) at a ₹0.05 step, all with
+#: futures. Tests of the real files' parsing use their own text.
+TEST_STOCKS = ("RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN", "BAJFINANCE",
+               "KOTAKBANK", "ITC", "HINDUNILVR", "LT")
+#: Stocks outside the default watchlist (name, price step): two with
+#: futures that can be added, one without (not offered).
+EXTRA_STOCKS = {
+    "TATASTEEL": ("TATA STEEL LIMITED", 0.01),
+    "MRF": ("MRF LTD", 5.0),
+    "SMALLCO": ("SMALL COMPANY LTD", 0.01),
+}
+
+
+def cm_row(short, name, tick=0.05):
+    return f"1,{name},0,1,{tick},X,0915-1530,2026-12-14,,NSE:{short}-EQ,10,10,1,{short},1,-1.0,XX,1,None,1,0.0"
+
+
+def fo_row(short):
+    return f"2,{short} FUT,13,500,0.05,,0915-1530,2026-12-14,1798539300,NSE:{short}26DECFUT,10,11,2,{short},1,-1.0,XX,1,None,0,0.0"
+
+
+@pytest.fixture(autouse=True)
+def _offline_instruments(monkeypatch, tmp_path):
+    """No symbol-master downloads: the instrument list is TEST_STOCKS."""
+    from features.instruments import instrument_book
+
+    async def cm():
+        rows = [cm_row(s, f"{s} LTD") for s in TEST_STOCKS]
+        rows += [cm_row(s, name, tick) for s, (name, tick) in EXTRA_STOCKS.items()]
+        return "\n".join(rows)
+
+    async def fno():
+        futures = list(TEST_STOCKS) + [s for s in EXTRA_STOCKS if s != "SMALLCO"]
+        return "\n".join(fo_row(s) for s in futures)
+
+    async def nifty100():
+        return "Company Name,Industry,Symbol,Series,ISIN Code\n"
+
+    monkeypatch.setattr(instrument_book, "_fetch_cm", cm)
+    monkeypatch.setattr(instrument_book, "_fetch_fno", fno)
+    monkeypatch.setattr(instrument_book, "_fetch_nifty100", nifty100)
+    monkeypatch.setattr(instrument_book, "_data_dir", tmp_path / "instruments")
+    monkeypatch.setattr(instrument_book, "_day", None)
+    monkeypatch.setattr(instrument_book, "_stocks", {})
+    monkeypatch.setattr(instrument_book, "_universe", {})
+    import asyncio
+
+    asyncio.run(instrument_book.load())
+
+
+@pytest.fixture(autouse=True)
 def _offline_news(monkeypatch):
     """Keep the suite off the network (RSS is only used for news blackouts)."""
     async def _noop(self):

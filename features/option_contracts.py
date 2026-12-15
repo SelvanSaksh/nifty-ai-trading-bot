@@ -185,6 +185,12 @@ class OptionBook:
         self._text, self._text_day = text, day
         return text
 
+    async def master_text(self, now_utc: Optional[datetime] = None) -> str:
+        """Today's master file text (downloaded once per IST day)."""
+        day = to_ist(now_utc or datetime.utcnow()).date().isoformat()
+        async with self._lock:
+            return await self._master_text(day)
+
     async def contracts(
         self, underlying: str, option_type: str = CALL, now_utc: Optional[datetime] = None
     ) -> List[OptionContract]:

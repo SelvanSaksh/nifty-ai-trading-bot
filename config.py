@@ -179,6 +179,13 @@ class Settings(BaseSettings):
     OPTION_DAILY_LOSS_LIMIT: float = 2_000.0
     OPTION_WEEKLY_LOSS_LIMIT: float = 5_000.0
     FYERS_SYMBOL_MASTER_URL: str = "https://public.fyers.in/sym_details/NSE_FO.csv"
+    # Watchlist universe (features/instruments.py): every NSE stock's name
+    # and price step, and the Nifty 100 constituents.
+    FYERS_CM_MASTER_URL: str = "https://public.fyers.in/sym_details/NSE_CM.csv"
+    NIFTY100_LIST_URL: str = "https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv"
+    # Most symbols the watchlist holds: the scanner makes two history
+    # requests per symbol each 15m bar, on the quota orders share.
+    MAX_WATCHLIST_SIZE: int = 30
     
     # ── Server ──────────────────────────────────────────────────
     HOST: str = "0.0.0.0"

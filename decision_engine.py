@@ -98,6 +98,7 @@ class DecisionEngine:
             target_3=target_3,
             risk_reward=round(risk_reward, 2),
             target_cap=levels.cap,
+            tick_size=_tick(analysis),
             ht_filter_passed=True
         )
     
@@ -422,14 +423,15 @@ def trade_levels(direction: Direction, analysis: Dict[str, Any]) -> Union[TradeL
             )
         else:
             basis = f"{settings.STOP_BUFFER_ATR:g} ATR {under} the {swing_word} {swing:,.2f}"
-    stop = round_to_tick(stop)
+    tick = _tick(analysis)
+    stop = round_to_tick(stop, tick)
     risk = abs(close - stop)
     barrier = nearest_barrier(direction, analysis.get("market_structure"), close)
     cap = None
     if barrier is not None:
-        cap = round_to_tick(barrier - side * settings.TARGET_CAP_BUFFER_ATR * atr)
-    full = trade_rules.targets_from(direction, close, stop)
-    targets = trade_rules.targets_from(direction, close, stop, cap)
+        cap = round_to_tick(barrier - side * settings.TARGET_CAP_BUFFER_ATR * atr, tick)
+    full = trade_rules.targets_from(direction, close, stop, tick=tick)
+    targets = trade_rules.targets_from(direction, close, stop, cap, tick)
     if targets == full:
         cap = None  # nothing in the way of T3
         how = f"{settings.TARGET_1_R:g}R / {settings.TARGET_2_R:g}R / {settings.TARGET_3_R:g}R"
@@ -444,6 +446,12 @@ def trade_levels(direction: Direction, analysis: Dict[str, Any]) -> Union[TradeL
         basis=f"Stop {stop:,.2f} ({basis}, risk {risk:,.2f}); targets {how}.",
         cap=cap,
     )
+
+
+def _tick(analysis: Dict[str, Any]) -> float:
+    """The analysed instrument's price step (``tick_size``, set by the
+    engine from instrument_book), 0.05 when not given."""
+    return analysis.get("tick_size") or 0.05
 
 
 def under_word(direction: Direction) -> str:

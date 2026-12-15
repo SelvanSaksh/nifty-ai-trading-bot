@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from analyzer import Analyzer
 from backtest.replay import OFFLINE_CONTEXT
+from features.instruments import instrument_book
 from decision_engine import DecisionEngine
 from models.candle import Candle
 from models.enums import Direction
@@ -130,6 +131,7 @@ class Scanner:
                 analyzer._finalize_candle(candles_15m[i], candles_15m[: i + 1])
             candle = candles_15m[-1]
             analysis = await analyzer.analyze(candle)
+            analysis["tick_size"] = instrument_book.tick_size(symbol)
             signal = self._engine.evaluate(analysis)
             trend = analysis.get("higher_timeframe_trend")
             return {

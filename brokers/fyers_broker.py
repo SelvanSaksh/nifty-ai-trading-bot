@@ -382,6 +382,23 @@ class FyersBroker(BaseBroker):
         else:
             self._subscribed_symbols.update(missing)
 
+    async def unsubscribe_ticks(self, symbols: list[str]):
+        """Stop the ticks of ``symbols``."""
+        self._wanted_symbols = [s for s in self._wanted_symbols if s not in symbols]
+        gone = [s for s in symbols if s in self._subscribed_symbols]
+        socket = self._data_socket
+        if socket is None or not gone:
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(
+                None, lambda: socket.unsubscribe(symbols=gone, data_type="SymbolUpdate")
+            )
+        except Exception as e:
+            print(f"[FYERS] Data socket unsubscribe failed: {e}")
+        else:
+            self._subscribed_symbols.difference_update(gone)
+
     async def _open_data_socket(self) -> bool:
         """Build and connect a data socket for every wanted symbol."""
         loop = asyncio.get_running_loop()

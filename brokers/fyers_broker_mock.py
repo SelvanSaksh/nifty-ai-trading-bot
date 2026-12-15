@@ -84,6 +84,9 @@ class FyersBroker(BaseBroker):
         self._session = asyncio.create_task(self._generate_mock_ticks())
         print(f"[MOCK] Subscribed to: {symbols}")
     
+    async def unsubscribe_ticks(self, symbols: list[str]):
+        self._symbols = [s for s in self._symbols if s not in symbols]
+
     async def _generate_mock_ticks(self):
         """Generate simulated ticks every second."""
         while self._running and self.is_connected:

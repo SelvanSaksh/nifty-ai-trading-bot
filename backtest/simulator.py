@@ -19,6 +19,7 @@ import trade_rules
 from backtest.costs import CostModel, Slippage, preset_for
 from backtest.replay import DecisionPoint, Replay, Tick
 from config import settings
+from features.instruments import instrument_book
 from decision_engine import DecisionEngine
 from models.enums import Direction, SignalResult, TradeStatus
 from models.trade import Trade
@@ -67,6 +68,7 @@ class Settings:
     costs: Optional[CostModel] = None       # None: preset_for(symbol)
     slippage: Slippage = field(default_factory=Slippage)
     trade_from: Optional[datetime] = None   # no entries before (warm-up), naive UTC
+    tick_size: Optional[float] = None       # None: instrument_book's (0.05 unloaded)
 
 
 @dataclass
@@ -131,6 +133,7 @@ class _Sim:
         self.risk.balance = config.capital  # the account stop's balance
         self.lot = config.lot_size or self.risk.lot_size_for(config.symbol)
         self.costs = config.costs or preset_for(config.symbol)
+        self.tick = config.tick_size or instrument_book.tick_size(config.symbol)
         self.active: Optional[TradeRecord] = None
         self.result = Result(variant, [])
         self.engine = DecisionEngine(
@@ -191,7 +194,7 @@ class _Sim:
         if not can_trade:
             self._skip(reason.split(":")[0].split(" (")[0])
             return
-        analysis = _apply_variant(point, self.variant)
+        analysis = {**_apply_variant(point, self.variant), "tick_size": self.tick}
         signal = self.engine.evaluate(analysis)
         if signal.direction != Direction.WAIT:
             self.result.signals += 1
@@ -230,7 +233,8 @@ class _Sim:
         trade = Trade(
             entry_time=tick.time, direction=signal.direction, entry_price=0.0,
             quantity=qty, initial_qty=qty, remaining_qty=qty,
-            stop_loss=round_to_tick(signal.stop_loss), target_1=levels[0],
+            stop_loss=round_to_tick(signal.stop_loss, signal.tick_size), target_1=levels[0],
+            tick_size=signal.tick_size,
             target_2=levels[1], target_3=levels[2],
             symbol=self.config.symbol, signal_score=signal.score,
             confidence=signal.confidence, paper_trade=True,
@@ -240,7 +244,8 @@ class _Sim:
         if trade.entry_price != tick.price:
             # As a live fill: targets measured again from the real entry.
             trade.target_1, trade.target_2, trade.target_3 = trade_rules.targets_from(
-                trade.direction, trade.entry_price, trade.stop_loss, signal.target_cap
+                trade.direction, trade.entry_price, trade.stop_loss, signal.target_cap,
+                signal.tick_size,
             )
         record.risk_rupees = abs(trade.entry_price - trade.stop_loss) * qty
         trade.planned_risk = round(record.risk_rupees, 2)

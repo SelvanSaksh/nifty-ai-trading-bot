@@ -67,6 +67,9 @@ class Trade(BaseModel):
     # premium, per unit). The rupee stop closes it at RUPEE_STOP_MULTIPLE
     # x this; None (older trades): no rupee stop.
     planned_risk: Optional[float] = None
+    # Price step of the levels (the stock's own; an index level's for an
+    # option trade). None (older trades): 0.05.
+    tick_size: Optional[float] = None
     result: Optional[SignalResult] = None
     
     # Metadata

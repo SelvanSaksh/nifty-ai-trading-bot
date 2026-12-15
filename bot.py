@@ -36,7 +36,8 @@ from models.signal import Signal
 from models.trade import Trade
 from models.enums import Direction, TradeStatus, SignalResult
 from config import settings
-from features.watchlist import watchlist_manager
+from features.watchlist import WatchlistError, watchlist_manager
+from features.instruments import InstrumentError, instrument_book
 from features.option_contracts import (
     OPTION_UNDERLYINGS,
     OptionContractError,
@@ -1250,6 +1251,13 @@ class NiftyBot:
         the analyzer's own structure (its buffer through this candle) is
         kept."""
         analysis = await self.analyzer.analyze(candle)
+        # Stops and targets on the instrument's own price step (a stop off
+        # the step is rejected by the exchange).
+        try:
+            await instrument_book.load()
+        except InstrumentError as exc:
+            print(f"[BOT] Instrument list unavailable: {exc}")
+        analysis["tick_size"] = instrument_book.tick_size(self.symbol)
         try:
             shared = await self.get_structure(self.symbol, "15m")
             if shared and not shared["error"] and self._structure_covers(shared, candle):
@@ -1443,6 +1451,11 @@ class NiftyBot:
                     "underlying_entry_price": entry_price,
                 }
                 fill_price = premium
+            elif not paper and self.symbol.endswith("-EQ") and not instrument_book.loaded:
+                return (
+                    f"Not entered: the price step of {self.symbol} is unknown (instrument "
+                    "list not loaded), and a stop off the step would be rejected"
+                )
             elif not paper and not self.symbol.endswith("-EQ"):
                 return (
                     f"{self.symbol} cannot be traded live: only NSE equities (-EQ) "
@@ -1471,7 +1484,8 @@ class NiftyBot:
                 remaining_qty=qty,
                 # On the exchange price step, so the bot and the broker stop
                 # trigger at the same price.
-                stop_loss=round_to_tick(signal.stop_loss),
+                stop_loss=round_to_tick(signal.stop_loss, signal.tick_size),
+                tick_size=signal.tick_size,
                 target_1=target_1,
                 target_2=target_2,
                 target_3=target_3,
@@ -1490,7 +1504,8 @@ class NiftyBot:
                 # at: the stop stays where the chart put it, the targets are
                 # measured again from the real fill (T1 still 1.5x the risk).
                 trade.target_1, trade.target_2, trade.target_3 = trade_rules.targets_from(
-                    trade.direction, trade.entry_price, trade.stop_loss, signal.target_cap
+                    trade.direction, trade.entry_price, trade.stop_loss, signal.target_cap,
+                    trade_rules.trade_tick(trade),
                 )
 
             # The loss expected at the stop, for the rupee stop: the
@@ -2002,6 +2017,62 @@ class NiftyBot:
             return
         await self._finish_trade(price, timestamp, reason)
 
+    async def add_to_watchlist(self, symbol: str) -> Dict[str, Any]:
+        """Add ``symbol`` (one of instrument_book's) to the watchlist and
+        start its quotes."""
+        symbol = (symbol or "").strip().upper()
+        try:
+            await instrument_book.load()
+        except InstrumentError as exc:
+            raise WatchlistError(f"The instrument list is unavailable: {exc}", 503)
+        instrument = instrument_book.get(symbol)
+        if instrument is None:
+            raise WatchlistError(
+                f"{symbol} cannot be added: only Nifty 50, Bank Nifty and the "
+                "Nifty 100 / F&O stocks are offered (liquid enough for realistic fills)",
+                400,
+            )
+        name = instrument.name.title() if instrument.instrument_type == "EQUITY" else instrument.name
+        item = await watchlist_manager.add_symbol(
+            symbol, name, instrument.instrument_type, settings.MAX_WATCHLIST_SIZE
+        )
+        if symbol not in self._all_symbols:
+            self._all_symbols.append(symbol)
+            if self.is_running:
+                try:
+                    await self.broker.subscribe_ticks(self._all_symbols)
+                except Exception as exc:
+                    print(f"[BOT] Ticks of {symbol} not subscribed: {exc}")
+        await self._broadcast({"type": "watchlist_changed", "symbols": watchlist_manager.symbols})
+        return {**item.to_dict(), "tick_size": instrument.tick_size}
+
+    async def remove_from_watchlist(self, symbol: str) -> Dict[str, Any]:
+        """Remove ``symbol`` from the watchlist (no longer listed or scanned).
+        Its live ticks keep flowing until the next restart, so a chart left
+        on it stays live. Not the symbol the bot trades, nor one with an
+        open trade."""
+        symbol = (symbol or "").strip().upper()
+        if symbol == self.symbol:
+            raise WatchlistError(
+                f"{symbol} is the symbol the bot trades: switch the bot to another one first"
+            )
+        if self.active_trade is not None and self.active_trade.symbol == symbol:
+            raise WatchlistError(f"{symbol} has an open trade ({self.active_trade.id})")
+        await watchlist_manager.remove_symbol(symbol)
+        await self._broadcast({"type": "watchlist_changed", "symbols": watchlist_manager.symbols})
+        return {"removed": symbol, "symbols": watchlist_manager.symbols}
+
+    async def _unwatch(self, symbol: str):
+        """Stop ``symbol``'s ticks (the option of a closed trade)."""
+        if symbol in self._all_symbols:
+            self._all_symbols.remove(symbol)
+        unsubscribe = getattr(self.broker, "unsubscribe_ticks", None)
+        if self.is_running and unsubscribe is not None:
+            try:
+                await unsubscribe([symbol])
+            except Exception as exc:
+                print(f"[BOT] Ticks of {symbol} not unsubscribed: {exc}")
+
     async def _finish_trade(self, price: float, timestamp: datetime, reason: str):
         """Book the close of everything still open at ``price``."""
         trade = self.active_trade
@@ -2046,6 +2117,10 @@ class NiftyBot:
         self.active_trade = None
         self._exit_retry_at = 0.0
         await self._broadcast_pnl()
+        if trade.option_symbol:
+            # The closed trade's contract needs no more ticks.
+            self._option_symbols.discard(trade.option_symbol)
+            await self._unwatch(trade.option_symbol)
 
         # Apply a symbol switch that was deferred while this trade was open.
         if self._pending_symbol_state is not None:

@@ -29,6 +29,8 @@ class Signal(BaseModel):
     # for a short); None when nothing is in the way. Used to re-measure the
     # targets from a live fill (trade_rules.targets_from).
     target_cap: Optional[float] = None
+    # The instrument's price step the levels are on (NSE stocks: ₹0.01-5).
+    tick_size: float = 0.05
     
     ht_filter_passed: bool = True
 

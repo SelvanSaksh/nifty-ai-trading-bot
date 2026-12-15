@@ -63,10 +63,15 @@ def level_entry(trade: Trade) -> float:
     return trade.entry_price
 
 
+def trade_tick(trade: Trade) -> float:
+    """The price step of ``trade``'s levels."""
+    return trade.tick_size or 0.05
+
+
 def breakeven_stop(trade: Trade) -> Optional[float]:
     """The entry level (on the price step) as the stop after T1, or None when
     the current stop already protects at least that much."""
-    stop = round_to_tick(level_entry(trade))
+    stop = round_to_tick(level_entry(trade), trade_tick(trade))
     if trade.direction == Direction.LONG:
         return stop if stop > trade.stop_loss else None
     return stop if stop < trade.stop_loss else None
@@ -76,7 +81,7 @@ def t1_lock_stop(trade: Trade) -> Optional[float]:
     """Target 1 (on the price step) as the stop after T2, or None when the
     current stop already protects at least that much. For an option trade
     both are index levels."""
-    stop = round_to_tick(trade.target_1)
+    stop = round_to_tick(trade.target_1, trade_tick(trade))
     if trade.direction == Direction.LONG:
         return stop if stop > trade.stop_loss else None
     return stop if stop < trade.stop_loss else None
@@ -200,7 +205,8 @@ def tick_away(price: float, side: int, tick: float = 0.05) -> float:
 
 
 def targets_from(
-    direction: Direction, entry: float, stop: float, cap: Optional[float] = None
+    direction: Direction, entry: float, stop: float, cap: Optional[float] = None,
+    tick: float = 0.05,
 ) -> Tuple[float, float, float]:
     """T1-T3 of a trade entered at ``entry`` with ``stop``: TARGET_n_R x the
     risk (entry to stop) beyond the entry, on the price step.
@@ -214,14 +220,14 @@ def targets_from(
     # On the price step away from the entry: rounding toward it could put
     # T1 under TARGET_1_R x the risk (and fail MIN_RISK_REWARD).
     t1, t2, t3 = (
-        tick_away(entry + side * r * risk, side)
+        tick_away(entry + side * r * risk, side, tick)
         for r in (settings.TARGET_1_R, settings.TARGET_2_R, settings.TARGET_3_R)
     )
     if cap is not None:
         def held(target: float) -> float:
             if direction == Direction.LONG:
-                return round_to_tick(max(min(target, cap), t1))
-            return round_to_tick(min(max(target, cap), t1))
+                return round_to_tick(max(min(target, cap), t1), tick)
+            return round_to_tick(min(max(target, cap), t1), tick)
 
         t2, t3 = held(t2), held(t3)
     return t1, t2, t3
@@ -239,7 +245,7 @@ def entry_levels(signal: Signal, price: float) -> Union[Tuple[float, float, floa
     past the signal's T1 (the move is gone).
     """
     long = signal.direction == Direction.LONG
-    stop = round_to_tick(signal.stop_loss)
+    stop = round_to_tick(signal.stop_loss, signal.tick_size)
     if (long and price <= stop) or (not long and price >= stop):
         return (
             f"the price {price:,.2f} is already at or through the stop {stop:,.2f}: "
@@ -252,7 +258,7 @@ def entry_levels(signal: Signal, price: float) -> Union[Tuple[float, float, floa
         )
     if signal.price is None or price == signal.price:
         return signal.target_1, signal.target_2, signal.target_3
-    return targets_from(signal.direction, price, stop, signal.target_cap)
+    return targets_from(signal.direction, price, stop, signal.target_cap, signal.tick_size)
 
 
 def partial_qty(trade: Trade, fraction: float, lot: int) -> int:

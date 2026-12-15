@@ -45,7 +45,8 @@ from fyers_auth import (
     safe_return_url,
     save_token,
 )
-from features.watchlist import watchlist_manager
+from features.watchlist import WatchlistError, watchlist_manager
+from features.instruments import InstrumentError, instrument_book
 from utils.engine_lock import EngineLockedError
 from utils.auth import (
     DEFAULT_ADMIN_KEY,
@@ -71,6 +72,9 @@ async def lifespan(app: FastAPI):
     # Startup
     ensure_data_dir()
     await init_db()
+    # The saved watchlist (the defaults on a new database), before the
+    # engine checks its symbol against it.
+    await watchlist_manager.load()
 
     app.state.bot = NiftyBot()
     app.state.startup_error = None
@@ -607,6 +611,41 @@ async def refresh_scanner():
             headers={"Retry-After": str(seconds)},
         )
     return {"message": "Scanning the watchlist", **bot.scanner.snapshot(), "bot_running": True}
+
+
+@app.get("/api/instruments/search")
+async def search_instruments(q: str = "", limit: int = 20):
+    """Instruments the watchlist can hold (Nifty 50, Bank Nifty, the Nifty
+    100 and F&O stocks) matching ``q``; each says if it is already in."""
+    try:
+        await instrument_book.load()
+    except InstrumentError as exc:
+        raise HTTPException(status_code=503, detail=f"Instrument list unavailable: {exc}")
+    held = set(watchlist_manager.symbols)
+    results = instrument_book.search(q[:40], max(1, min(limit, 50)))
+    return {"results": [{**i.to_dict(), "in_watchlist": i.symbol in held} for i in results]}
+
+
+class WatchlistSymbolRequest(BaseModel):
+    symbol: str = Field(max_length=40)
+
+
+@app.post("/api/watchlist", dependencies=[Depends(require_admin)])
+async def add_watchlist_symbol(request: WatchlistSymbolRequest):
+    """Add an instrument (from /api/instruments/search) to the watchlist."""
+    try:
+        return await app.state.bot.add_to_watchlist(request.symbol)
+    except WatchlistError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.delete("/api/watchlist", dependencies=[Depends(require_admin)])
+async def remove_watchlist_symbol(symbol: str):
+    """Remove ``symbol`` from the watchlist (not the traded one)."""
+    try:
+        return await app.state.bot.remove_from_watchlist(symbol)
+    except WatchlistError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
 
 
 @app.get("/api/watchlist")

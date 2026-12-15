@@ -93,6 +93,16 @@ async def init_db():
             )
         """)
 
+        # Watchlist (search/add/remove from the dashboard)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS watchlist (
+                symbol TEXT PRIMARY KEY, name TEXT NOT NULL,
+                exchange TEXT NOT NULL DEFAULT 'NSE',
+                instrument_type TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
+                added_at TEXT
+            )
+        """)
+
         # Trades table
         await db.execute("""
             CREATE TABLE IF NOT EXISTS trades (
@@ -199,6 +209,7 @@ async def init_db():
             "lot_size": "INTEGER",
             "charges": "REAL NOT NULL DEFAULT 0",
             "planned_risk": "REAL",
+            "tick_size": "REAL",
             "underlying_entry_price": "REAL",
         })
 
@@ -383,7 +394,7 @@ _TRADE_COLUMNS = (
     "exit_price", "exit_time", "exit_reason",
     "entry_order_id", "sl_order_id",
     "option_symbol", "option_type", "option_strike", "option_expiry",
-    "lot_size", "underlying_entry_price", "charges", "planned_risk",
+    "lot_size", "underlying_entry_price", "charges", "planned_risk", "tick_size",
 )
 _TRADE_TIMES = {
     "entry_time", "exit_t1_time", "exit_t2_time", "exit_t3_time", "exit_sl_time",
@@ -456,6 +467,31 @@ async def get_trade(trade_id: str) -> Optional[Trade]:
         cursor = await db.execute("SELECT * FROM trades WHERE id = ?", (trade_id,))
         row = await cursor.fetchone()
     return _row_to_trade(row) if row is not None else None
+
+
+async def get_watchlist_items() -> List[Dict[str, Any]]:
+    """The saved watchlist, in order."""
+    async with _db() as db:
+        cursor = await db.execute(
+            "SELECT symbol, name, exchange, instrument_type, added_at FROM watchlist "
+            "ORDER BY position, added_at"
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+async def save_watchlist_item(item, position: int) -> None:
+    async with _db() as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO watchlist (symbol, name, exchange, instrument_type, position, added_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (item.symbol, item.name, item.exchange, item.instrument_type, position,
+             item.added_at.isoformat()),
+        )
+
+
+async def delete_watchlist_item(symbol: str) -> None:
+    async with _db() as db:
+        await db.execute("DELETE FROM watchlist WHERE symbol = ?", (symbol,))
 
 
 async def get_closed_pnl(paper: bool, since: Optional[str] = None) -> float:
